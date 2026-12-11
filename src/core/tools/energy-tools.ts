@@ -442,7 +442,7 @@ export function registerEnergyTools(server: McpServer) {
         page: z.number().int().min(0).optional().describe("Page number (0-indexed). Default: 0"),
         pageSize: z.number().int().positive().optional().describe("Results per page. Default: 10"),
         network: z.string().optional().describe("Network. Default: mainnet"),
-        eventCursor: z.string().optional().describe("Optional opaque continuation cursor from a prior response's cursor field (a TronGrid event fingerprint/next-link or a server-issued evtcur:v1 continuation cursor) to paginate an on-chain event scan"),
+        eventCursor: z.string().optional().describe("Optional opaque continuation cursor from a prior response's cursor field (a TronGrid event fingerprint/next-link or a server-issued continuation cursor) to paginate an on-chain event scan"),
       },
       annotations: { title: "User Energy Rental Orders", readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },

@@ -1296,18 +1296,23 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(smallFirst.cursor).toMatch(/^evtcur:v1:/);
 
     // Follow-up call uses default pageSize=10 (caller omitted pageSize!)
+    // Continuation slices ALWAYS report total=null / receiverTotal=null (never trust unverified totals from a cursor)
     const defaultSizeFollowUp = await getUserRentalOrders(RENTER, "renter", 0, 10, "nile", {
       cursor: smallFirst.cursor!,
     });
     expect(defaultSizeFollowUp.orders).toHaveLength(2);
-    expect(defaultSizeFollowUp.total).toBe(3);
+    expect(defaultSizeFollowUp.total).toBeNull();
+    expect(defaultSizeFollowUp.receiverTotal).toBeNull();
+    expect((defaultSizeFollowUp as any).scannedOrderCount).toBe(2);
     expect((defaultSizeFollowUp as any).hasMore).toBe(false);
     expect(defaultSizeFollowUp.cursor).toBeNull();
+    expect((defaultSizeFollowUp as any).reachedEnd).toBe(true);
     expect(new Set([...smallFirst.orders, ...defaultSizeFollowUp.orders].map((o: any) => o.receiver))).toEqual(
       new Set([R1, R2, R3]),
     );
 
-    // Tampered / cross-address / cross-network / smuggled-URL evtcur:v1 cursors MUST be rejected
+    // Tampered / cross-address / cross-network / smuggled-URL evtcur:v1 cursors MUST be rejected,
+    // and forged `totR` inside a valid cursor MUST NOT produce a numeric `total`
     await expect(
       getUserRentalOrders(OTHER, "renter", 0, 10, "nile", { cursor: smallFirst.cursor! }),
     ).rejects.toThrow(/cursor address does not match/i);
@@ -1325,11 +1330,10 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
           addr: RENTER,
           net: "nile",
           type: "renter",
-          pr: [[RENTER, R1]],
+          pr: [R1],
           pv: [],
           next: "https://evil.example/v1/contracts/X/events",
           done: false,
-          scanOk: false,
           ue: 0,
           up: 0,
         }),
@@ -1338,6 +1342,92 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     await expect(
       getUserRentalOrders(RENTER, "renter", 0, 10, "nile", { cursor: smuggledCursor }),
     ).rejects.toThrow(/Invalid eventCursor/i);
+
+    const forgedTotalCursor =
+      "evtcur:v1:" +
+      Buffer.from(
+        JSON.stringify({
+          v: 1,
+          addr: RENTER,
+          net: "nile",
+          type: "renter",
+          pr: [R1],
+          pv: [],
+          next: null,
+          done: true,
+          scanOk: true,
+          totR: 9999,
+          totV: 0,
+          ue: 0,
+          up: 0,
+        }),
+        "utf8",
+      ).toString("base64url");
+    const forgedResp = await getUserRentalOrders(RENTER, "renter", 0, 10, "nile", {
+      cursor: forgedTotalCursor,
+    });
+    expect(forgedResp.total).toBeNull();
+    expect(forgedResp.receiverTotal).toBeNull();
+    expect(forgedResp.orders).toHaveLength(1);
+
+    // Large order set (3,000 orders exceeding stateless cursor length limit) MUST spill over to bounded
+    // `evtcur:m1:` handle and NEVER emit a cursor that the service rejects on the next call
+    const largeTronWeb = {
+      ...makeTronWeb((selector) => {
+        if (selector === "getRentInfo(address,address,uint256)") return pad3Words(100_000_000, 1, 0);
+        if (selector === "rentals(address,address,uint256)") return pad3Words(2_000_000_000, 100_000_000, 1);
+        return null;
+      }),
+      address: {
+        fromHex: (hex: string) => TronWeb.address.fromHex(hex),
+      },
+    };
+    mockGetTronWeb.mockReturnValue(largeTronWeb);
+    const largeRenterHex = TronWeb.address.toHex(RENTER);
+    const largeEvents = Array.from({ length: 3000 }, (_, i) => ({
+      result: {
+        renter: largeRenterHex,
+        receiver: "0x" + (i + 1).toString(16).padStart(40, "0"),
+      },
+    }));
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: largeEvents,
+        meta: {},
+      }),
+    })) as any;
+
+    const largeP0 = await getUserRentalOrders(RENTER, "renter", 0, 10, "nile");
+    expect(largeP0.total).toBe(3000);
+    expect(largeP0.orders).toHaveLength(10);
+    expect((largeP0 as any).hasMore).toBe(true);
+    expect(largeP0.cursor).toMatch(/^evtcur:m1:[0-9a-f]{32}$/);
+
+    // Follow-up with the emitted `evtcur:m1:` cursor MUST succeed (not reject its own cursor)
+    const largeP1 = await getUserRentalOrders(RENTER, "renter", 0, 10, "nile", {
+      cursor: largeP0.cursor!,
+    });
+    expect(largeP1.orders).toHaveLength(10);
+    expect(largeP1.total).toBeNull();
+    expect(largeP1.receiverTotal).toBeNull();
+    expect((largeP1 as any).hasMore).toBe(true);
+    const p0Receivers = new Set(largeP0.orders.map((o: any) => o.receiver));
+    expect(largeP1.orders.every((o: any) => !p0Receivers.has(o.receiver))).toBe(true);
+
+    // Cross-address reuse or unknown `evtcur:m1:` handle MUST be rejected
+    await expect(
+      getUserRentalOrders(OTHER, "renter", 0, 10, "nile", { cursor: largeP0.cursor! }),
+    ).rejects.toThrow(/cursor address does not match/i);
+    await expect(
+      getUserRentalOrders(RENTER, "renter", 0, 10, "nile", {
+        cursor: "evtcur:m1:" + "0".repeat(32),
+      }),
+    ).rejects.toThrow(/expired or unknown/i);
+
+    // Restore smaller mock tronWeb for remaining mainnet fallback assertions below
+    mockGetTronWeb.mockReturnValue(tronWeb);
 
     // Mid-pagination source switch on mainnet: if backend API succeeded on page 0 and FAILS on page 1,
     // MUST throw instead of silently switching to event scan (different sort order would duplicate/omit orders)

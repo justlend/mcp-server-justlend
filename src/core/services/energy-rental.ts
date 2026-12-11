@@ -9,6 +9,7 @@
  * - Return/cancel energy rental (with order existence checks)
  */
 
+import { randomBytes } from "crypto";
 import { TronWeb } from "tronweb";
 import { getTronWeb } from "./clients.js";
 import { getSigningClient } from "./wallet.js";
@@ -1176,27 +1177,61 @@ export async function getOrdersFromContractEvents(
  *    and throw when order state cannot be determined.
  */
 const CONTINUATION_CURSOR_PREFIX = "evtcur:v1:";
+const MEMORY_CURSOR_PREFIX = "evtcur:m1:";
 const MAX_CONTINUATION_CURSOR_LEN = 131_072;
+const MAX_MEMORY_CURSORS = 64;
+const MEMORY_CURSOR_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 interface EventContinuationCursorPayload {
   v: 1;
   addr: string;
   net: "mainnet" | "nile";
   type: "renter" | "receiver" | "all";
-  pr: Array<[string, string]>;
-  pv: Array<[string, string]>;
+  /** Counterparty receiver addresses for pending renter orders (renter === addr). */
+  pr: string[];
+  /** Counterparty renter addresses for pending receiver orders (receiver === addr). */
+  pv: string[];
   next: string | null;
   done: boolean;
-  scanOk: boolean;
   ue: number;
   up: number;
-  totR?: number;
-  totV?: number;
+}
+
+const memoryContinuationCursors = new Map<
+  string,
+  { payload: EventContinuationCursorPayload; expiresAt: number }
+>();
+
+function pruneMemoryContinuationCursors(now = Date.now()): void {
+  for (const [token, entry] of memoryContinuationCursors.entries()) {
+    if (entry.expiresAt <= now) {
+      memoryContinuationCursors.delete(token);
+    }
+  }
+  while (memoryContinuationCursors.size > MAX_MEMORY_CURSORS) {
+    const oldestKey = memoryContinuationCursors.keys().next().value;
+    if (oldestKey === undefined) break;
+    memoryContinuationCursors.delete(oldestKey);
+  }
 }
 
 function encodeContinuationCursor(payload: EventContinuationCursorPayload): string {
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  return `${CONTINUATION_CURSOR_PREFIX}${encoded}`;
+  const stateless = `${CONTINUATION_CURSOR_PREFIX}${encoded}`;
+  if (stateless.length <= MAX_CONTINUATION_CURSOR_LEN) {
+    return stateless;
+  }
+  // Spill over very large order sets into a bounded in-memory LRU/TTL handle so the server
+  // never emits a continuation cursor that decodeContinuationCursor would reject for length.
+  const now = Date.now();
+  pruneMemoryContinuationCursors(now);
+  const token = randomBytes(16).toString("hex");
+  memoryContinuationCursors.set(token, {
+    payload,
+    expiresAt: now + MEMORY_CURSOR_TTL_MS,
+  });
+  pruneMemoryContinuationCursors(now);
+  return `${MEMORY_CURSOR_PREFIX}${token}`;
 }
 
 function decodeContinuationCursor(
@@ -1211,16 +1246,31 @@ function decodeContinuationCursor(
   if (rawCursor.length > MAX_CONTINUATION_CURSOR_LEN) {
     throw new Error("Invalid eventCursor: continuation cursor exceeds maximum length");
   }
-  const encoded = rawCursor.slice(CONTINUATION_CURSOR_PREFIX.length);
-  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
-    throw new Error("Invalid eventCursor: malformed continuation cursor encoding");
-  }
 
   let parsed: any;
-  try {
-    parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-  } catch {
-    throw new Error("Invalid eventCursor: failed to decode continuation cursor JSON");
+  if (rawCursor.startsWith(MEMORY_CURSOR_PREFIX)) {
+    const token = rawCursor.slice(MEMORY_CURSOR_PREFIX.length);
+    if (!/^[0-9a-f]{32}$/.test(token)) {
+      throw new Error("Invalid eventCursor: malformed memory continuation cursor token");
+    }
+    const now = Date.now();
+    pruneMemoryContinuationCursors(now);
+    const entry = memoryContinuationCursors.get(token);
+    if (!entry || entry.expiresAt <= now) {
+      memoryContinuationCursors.delete(token);
+      throw new Error("Invalid eventCursor: continuation cursor expired or unknown; restart from page=0");
+    }
+    parsed = entry.payload;
+  } else {
+    const encoded = rawCursor.slice(CONTINUATION_CURSOR_PREFIX.length);
+    if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+      throw new Error("Invalid eventCursor: malformed continuation cursor encoding");
+    }
+    try {
+      parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    } catch {
+      throw new Error("Invalid eventCursor: failed to decode continuation cursor JSON");
+    }
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.v !== 1) {
@@ -1235,12 +1285,7 @@ function decodeContinuationCursor(
   if (parsed.type !== expectedType) {
     throw new Error("Invalid eventCursor: cursor role filter does not match queried type");
   }
-  if (
-    !Array.isArray(parsed.pr) ||
-    !Array.isArray(parsed.pv) ||
-    typeof parsed.done !== "boolean" ||
-    typeof parsed.scanOk !== "boolean"
-  ) {
+  if (!Array.isArray(parsed.pr) || !Array.isArray(parsed.pv) || typeof parsed.done !== "boolean") {
     throw new Error("Invalid eventCursor: malformed continuation cursor structure");
   }
 
@@ -1250,32 +1295,19 @@ function decodeContinuationCursor(
     throw new Error("Invalid eventCursor: malformed unverified counts");
   }
 
-  const validatePairs = (pairs: unknown[], role: "renter" | "receiver"): Array<[string, string]> => {
-    const out: Array<[string, string]> = [];
-    for (const entry of pairs) {
-      if (
-        !Array.isArray(entry) ||
-        entry.length !== 2 ||
-        typeof entry[0] !== "string" ||
-        typeof entry[1] !== "string" ||
-        !TRON_ADDRESS_RE.test(entry[0]) ||
-        !TRON_ADDRESS_RE.test(entry[1])
-      ) {
-        throw new Error("Invalid eventCursor: malformed pending order pair");
+  const validateAddresses = (entries: unknown[]): string[] => {
+    const out: string[] = [];
+    for (const entry of entries) {
+      if (typeof entry !== "string" || !TRON_ADDRESS_RE.test(entry)) {
+        throw new Error("Invalid eventCursor: malformed pending order counterparty address");
       }
-      if (role === "renter" && entry[0] !== expectedAddress) {
-        throw new Error("Invalid eventCursor: pending renter pair does not belong to queried address");
-      }
-      if (role === "receiver" && entry[1] !== expectedAddress) {
-        throw new Error("Invalid eventCursor: pending receiver pair does not belong to queried address");
-      }
-      out.push([entry[0], entry[1]]);
+      out.push(entry);
     }
     return out;
   };
 
-  const pr = validatePairs(parsed.pr, "renter");
-  const pv = validatePairs(parsed.pv, "receiver");
+  const pr = validateAddresses(parsed.pr);
+  const pv = validateAddresses(parsed.pv);
   if (expectedType === "renter" && pv.length > 0) {
     throw new Error("Invalid eventCursor: unexpected receiver pairs for type='renter'");
   }
@@ -1292,21 +1324,9 @@ function decodeContinuationCursor(
       throw new Error("Invalid eventCursor: malformed next cursor inside continuation payload");
     }
     const trimmedNext = parsed.next.trim();
-    // Validate nested TronGrid cursor immediately so cross-origin/tampered URLs cannot be smuggled inside evtcur:v1
+    // Validate nested TronGrid cursor immediately so cross-origin/tampered URLs cannot be smuggled inside continuation cursors
     resolveStartEventUrl(trimmedNext, baseEventUrl, allowedOrigin, allowedPathname);
     next = trimmedNext;
-  }
-
-  let totR: number | undefined;
-  let totV: number | undefined;
-  if (parsed.scanOk) {
-    const parsedTotR = parseNonNegativeInteger(parsed.totR);
-    const parsedTotV = parseNonNegativeInteger(parsed.totV);
-    if (parsedTotR === null || parsedTotV === null || parsedTotR < pr.length || parsedTotV < pv.length) {
-      throw new Error("Invalid eventCursor: malformed totals in complete continuation cursor");
-    }
-    totR = parsedTotR;
-    totV = parsedTotV;
   }
 
   return {
@@ -1318,11 +1338,8 @@ function decodeContinuationCursor(
     pv,
     next,
     done: parsed.done,
-    scanOk: parsed.scanOk,
     ue,
     up,
-    ...(totR !== undefined ? { totR } : {}),
-    ...(totV !== undefined ? { totV } : {}),
   };
 }
 
@@ -1346,10 +1363,14 @@ export async function getUserRentalOrders(
   const normalizedCursor = typeof options.cursor === "string" ? options.cursor.trim() : "";
   const canonicalNetwork: "mainnet" | "nile" = isNileNetwork(network) ? "nile" : "mainnet";
 
-  // Serve buffered continuation cursors (`evtcur:v1:...`) directly by verifying the next `pageSize`
-  // pending pairs on-chain — without re-querying a drifting descending TronGrid window and without
-  // depending on callers passing the exact same `pageSize` on follow-up requests.
-  if (normalizedCursor.startsWith(CONTINUATION_CURSOR_PREFIX)) {
+  // Serve buffered continuation cursors (`evtcur:v1:...` or `evtcur:m1:...`) directly by verifying
+  // the next `pageSize` pending pairs on-chain — without re-querying a drifting descending TronGrid
+  // window, without depending on matching `pageSize` across calls, and without echoing unverified
+  // global totals from a client-supplied cursor (`total` / `receiverTotal` are always `null`).
+  if (
+    normalizedCursor.startsWith(CONTINUATION_CURSOR_PREFIX) ||
+    normalizedCursor.startsWith(MEMORY_CURSOR_PREFIX)
+  ) {
     const addrs = getJustLendAddresses(network);
     const networkConfig = getNetworkConfig(network);
     const allowedPathname = `/v1/contracts/${addrs.strx.market}/events`;
@@ -1368,15 +1389,18 @@ export async function getUserRentalOrders(
       allowedPathname,
     );
 
-    const batchRenterPairs = decoded.pr.slice(0, pageSize);
-    const remainingRenterPairs = decoded.pr.slice(pageSize);
-    const batchReceiverPairs = decoded.pv.slice(0, pageSize);
-    const remainingReceiverPairs = decoded.pv.slice(pageSize);
+    const batchRenterReceivers = decoded.pr.slice(0, pageSize);
+    const remainingRenterReceivers = decoded.pr.slice(pageSize);
+    const batchReceiverRenters = decoded.pv.slice(0, pageSize);
+    const remainingReceiverRenters = decoded.pv.slice(pageSize);
 
     // Deduplicate on-chain getRentInfo calls when a self-rental appears in both batches
     const uniqueBatchPairs = new Map<string, [string, string]>();
-    for (const pair of [...batchRenterPairs, ...batchReceiverPairs]) {
-      uniqueBatchPairs.set(`${pair[0]}-${pair[1]}`, pair);
+    for (const receiver of batchRenterReceivers) {
+      uniqueBatchPairs.set(`${address}-${receiver}`, [address, receiver]);
+    }
+    for (const renter of batchReceiverRenters) {
+      uniqueBatchPairs.set(`${renter}-${address}`, [renter, address]);
     }
 
     const verifiedOrdersByKey = new Map<string, any>();
@@ -1405,19 +1429,15 @@ export async function getUserRentalOrders(
       }),
     );
 
-    const verifiedRenterOrders = batchRenterPairs
-      .map(([r, v]) => verifiedOrdersByKey.get(`${r}-${v}`))
+    const verifiedRenterOrders = batchRenterReceivers
+      .map((receiver) => verifiedOrdersByKey.get(`${address}-${receiver}`))
       .filter(Boolean);
-    const verifiedReceiverOrders = batchReceiverPairs
-      .map(([r, v]) => verifiedOrdersByKey.get(`${r}-${v}`))
+    const verifiedReceiverOrders = batchReceiverRenters
+      .map((renter) => verifiedOrdersByKey.get(`${renter}-${address}`))
       .filter(Boolean);
 
-    const hasRemainingBuffered = remainingRenterPairs.length > 0 || remainingReceiverPairs.length > 0;
+    const hasRemainingBuffered = remainingRenterReceivers.length > 0 || remainingReceiverRenters.length > 0;
     const totalUnverifiedPairs = decoded.up + unverifiedPairAddresses.length;
-    const allBatchStillActive =
-      unverifiedPairAddresses.length === 0 &&
-      verifiedRenterOrders.length === batchRenterPairs.length &&
-      verifiedReceiverOrders.length === batchReceiverPairs.length;
 
     const nextCursor = hasRemainingBuffered
       ? encodeContinuationCursor({
@@ -1425,51 +1445,25 @@ export async function getUserRentalOrders(
           addr: decoded.addr,
           net: decoded.net,
           type: decoded.type,
-          pr: remainingRenterPairs,
-          pv: remainingReceiverPairs,
+          pr: remainingRenterReceivers,
+          pv: remainingReceiverRenters,
           next: decoded.next,
           done: decoded.done,
-          scanOk: decoded.scanOk && allBatchStillActive,
           ue: decoded.ue,
           up: totalUnverifiedPairs,
-          ...(decoded.scanOk && allBatchStillActive && decoded.totR !== undefined && decoded.totV !== undefined
-            ? { totR: decoded.totR, totV: decoded.totV }
-            : {}),
         })
       : decoded.next;
 
-    const reachedEnd = !hasRemainingBuffered && decoded.done && decoded.next === null && decoded.ue === 0 && totalUnverifiedPairs === 0;
-    const keepCompleteTotals = decoded.scanOk && allBatchStillActive && decoded.totR !== undefined && decoded.totV !== undefined;
-
-    if (keepCompleteTotals) {
-      return {
-        total: decoded.totR!,
-        receiverTotal: decoded.totV!,
-        orders: verifiedRenterOrders,
-        receiverOrders: verifiedReceiverOrders,
-        source: "on-chain-event-scan" as const,
-        complete: false,
-        completeness: "incomplete" as DataCompleteness,
-        eventScanComplete: true,
-        hasMore: Boolean(nextCursor),
-        page,
-        pageSize,
-        isResumedSlice: true,
-        reachedEnd,
-        cursor: nextCursor,
-        pagesScanned: 0,
-        unverifiedEvents: 0,
-        unverifiedPairs: 0,
-      };
-    }
+    const reachedEnd =
+      !hasRemainingBuffered && decoded.done && decoded.next === null && decoded.ue === 0 && totalUnverifiedPairs === 0;
 
     const continuationWarning = hasRemainingBuffered
-      ? `Continuation page bounded to pageSize (${pageSize}); pass cursor to fetch remaining buffered orders before advancing to later events.`
+      ? `Continuation slice bounded to pageSize (${pageSize}); total/receiverTotal are null because only this slice was verified on-chain. Pass cursor to fetch remaining buffered orders and merge across slices.`
       : nextCursor
-        ? "Buffered orders from the previous event window have been delivered; pass cursor to continue scanning earlier TronGrid events (total/receiverTotal are null)."
+        ? "Buffered orders from the previous event window have been delivered (total/receiverTotal are null); pass cursor to continue scanning earlier TronGrid events and merge across slices."
         : reachedEnd
           ? "Resumed from eventCursor and reached the end of the event stream. Results cover only this continuation slice (total/receiverTotal are null); merge with earlier slices to determine global totals."
-          : "Resumed from eventCursor; some orders closed or could not be verified on-chain (total/receiverTotal are null). Merge with earlier slices or query get_energy_rent_info directly.";
+          : "Resumed from eventCursor; some events or pairs could not be verified on-chain (total/receiverTotal are null). Merge with earlier slices or query get_energy_rent_info directly.";
 
     return {
       total: null,
@@ -1770,16 +1764,16 @@ export async function getUserRentalOrders(
     const end = start + pageSize;
     const pagedRenterOrders = filteredRenterOrders.slice(start, end);
     const pagedReceiverOrders = filteredReceiverOrders.slice(start, end);
-    const remainingRenterPairs: Array<[string, string]> = filteredRenterOrders
+    const remainingRenterReceivers: string[] = filteredRenterOrders
       .slice(end)
-      .map((o: any) => [o.renter, o.receiver]);
-    const remainingReceiverPairs: Array<[string, string]> = filteredReceiverOrders
+      .map((o: any) => o.receiver);
+    const remainingReceiverRenters: string[] = filteredReceiverOrders
       .slice(end)
-      .map((o: any) => [o.renter, o.receiver]);
+      .map((o: any) => o.renter);
     const total = filteredRenterOrders.length;
     const receiverTotal = filteredReceiverOrders.length;
-    const hasMoreRenter = remainingRenterPairs.length > 0;
-    const hasMoreReceiver = remainingReceiverPairs.length > 0;
+    const hasMoreRenter = remainingRenterReceivers.length > 0;
+    const hasMoreReceiver = remainingReceiverRenters.length > 0;
     const hasMore =
       type === "renter"
         ? hasMoreRenter
@@ -1788,7 +1782,7 @@ export async function getUserRentalOrders(
           : hasMoreRenter || hasMoreReceiver;
     const isCompleteSinglePage = page === 0 && !hasMore;
 
-    // Emit an opaque `evtcur:v1:` continuation cursor containing the remaining pairs so follow-up calls
+    // Emit an opaque continuation cursor containing the remaining counterparty addresses so follow-up calls
     // stay pinned to `on-chain-event-scan` and never skip orders even if optional `pageSize` changes/defaults.
     const nextCursor = hasMore
       ? encodeContinuationCursor({
@@ -1796,15 +1790,12 @@ export async function getUserRentalOrders(
           addr: address,
           net: canonicalNetwork,
           type,
-          pr: remainingRenterPairs,
-          pv: remainingReceiverPairs,
+          pr: remainingRenterReceivers,
+          pv: remainingReceiverRenters,
           next: null,
           done: true,
-          scanOk: true,
           ue: 0,
           up: 0,
-          totR: total,
-          totV: receiverTotal,
         })
       : null;
 
@@ -1862,29 +1853,28 @@ export async function getUserRentalOrders(
 
   // Bound returned arrays strictly to `pageSize` even on incomplete/resumed event scans.
   // When the scanned window contains more items than fit in `pageSize`, buffer the remaining discovered
-  // pairs into an opaque `evtcur:v1:` continuation cursor (together with TronGrid's next cursor) so
+  // counterparty addresses into an opaque continuation cursor (together with TronGrid's next cursor) so
   // follow-up calls NEVER re-scan a drifting descending TronGrid window and NEVER lose orders when other
   // users emit new RentResource events.
   const pagedRenterSlice = filteredRenterOrders.slice(0, pageSize);
   const pagedReceiverSlice = filteredReceiverOrders.slice(0, pageSize);
-  const remainingRenterPairs: Array<[string, string]> = filteredRenterOrders
+  const remainingRenterReceivers: string[] = filteredRenterOrders
     .slice(pageSize)
-    .map((o: any) => [o.renter, o.receiver]);
-  const remainingReceiverPairs: Array<[string, string]> = filteredReceiverOrders
+    .map((o: any) => o.receiver);
+  const remainingReceiverRenters: string[] = filteredReceiverOrders
     .slice(pageSize)
-    .map((o: any) => [o.renter, o.receiver]);
-  const hasMoreInSlice = remainingRenterPairs.length > 0 || remainingReceiverPairs.length > 0;
+    .map((o: any) => o.renter);
+  const hasMoreInSlice = remainingRenterReceivers.length > 0 || remainingReceiverRenters.length > 0;
   const nextSliceCursor = hasMoreInSlice
     ? encodeContinuationCursor({
         v: 1,
         addr: address,
         net: canonicalNetwork,
         type,
-        pr: remainingRenterPairs,
-        pv: remainingReceiverPairs,
+        pr: remainingRenterReceivers,
+        pv: remainingReceiverRenters,
         next: eventOrders.cursor,
         done: eventOrders.reachedEnd,
-        scanOk: false,
         ue: eventOrders.unverifiedEvents,
         up: eventOrders.unverifiedPairs,
       })

@@ -727,7 +727,7 @@ Consume `structuredContent` when available; older clients may continue parsing t
 | `page` | number (min 0, max 9007199254740991) | — |  | Page number (0-indexed). Default: 0 |
 | `pageSize` | number (> 0, max 9007199254740991) | — |  | Results per page. Default: 10 |
 | `network` | string | — |  | Network. Default: mainnet |
-| `eventCursor` | string | — |  | Optional opaque continuation cursor from a prior response's cursor field (a TronGrid event fingerprint/next-link or a server-issued evtcur:v1 continuation cursor) to paginate an on-chain event scan |
+| `eventCursor` | string | — |  | Optional opaque continuation cursor from a prior response's cursor field (a TronGrid event fingerprint/next-link or a server-issued continuation cursor) to paginate an on-chain event scan |
 
 ### `get_energy_rent_info`
 
