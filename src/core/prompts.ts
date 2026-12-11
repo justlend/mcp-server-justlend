@@ -329,18 +329,17 @@ Present as a structured portfolio report with clear sections, numbers, and actio
 2. **Rental Status**: Call the \`get_energy_rental_params\` tool to check:
    - Is \`rentPaused\` false? (rental must be enabled)
    - What is the max rentable amount?
-3. **Price Estimate**: Call the \`calculate_energy_rental_price\` tool with energyAmount=${energyAmount}, durationDays=${durationDays} to get:
-   - Total TRX prepayment needed
-   - Security deposit amount
-   - Daily rental cost
-4. **Balance Check**: Call the \`get_trx_balance\` tool to verify sufficient TRX for prepayment + gas (~200 TRX).
-5. **Existing Rental**: Call the \`get_energy_rent_info\` tool with receiverAddress='${receiverAddress}' to check if there's already an active rental.
+3. **Existing Rental**: Call the \`get_energy_rent_info\` tool with receiverAddress='${receiverAddress}' to check if there's already an active rental.
+4. **Price Preview**: Call the \`calculate_energy_rental_price\` tool with \`energyAmount=${energyAmount}\`, \`receiverAddress='${receiverAddress}'\`, and \`durationHours\` (for new rentals: \`${durationDays} * 24\`; for renewals: \`durationHours\` is **additive** — pass \`0\` or omit to keep existing remaining duration, or pass additional hours to extend). Review and confirm with the user:
+   - For renewals: existing remaining duration, added duration, total duration, and renewal prepayment
+   - Total TRX prepayment needed, security deposit, and daily rental cost
+5. **Balance Check**: Call the \`get_trx_balance\` tool to verify sufficient TRX for prepayment + gas (~200 TRX).
 
 ## Execute Rental
-6. If all checks pass, call the \`rent_energy\` tool with:
+6. Only after the user confirms the preview above, call the \`rent_energy\` tool with:
    - receiverAddress='${receiverAddress}'
    - energyAmount=${energyAmount}
-   - durationDays=${durationDays}
+   - durationHours matching the confirmed preview (\`${durationDays} * 24\` for new rentals; \`0\`/omitted or confirmed additional hours for renewals)
 
 ## Post-Rental Verification
 7. Call the \`get_energy_rent_info\` tool to confirm the rental is active.

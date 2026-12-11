@@ -2,6 +2,16 @@
 
 All notable changes to `@justlend/mcp-server-justlend` are documented here. Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) with [Semantic Versioning](https://semver.org/). Dates are approximate, derived from git history; see the repository log for exact commits.
 
+## [1.1.4] — 2026-12-11
+
+**Theme**: fail-closed energy rental reads, paginated event fallback with explicit completeness, and unified additive renewal duration semantics.
+
+### Fixed
+
+- **Energy rental order event fallback (`JL-067`)**: `getOrdersFromContractEvents` / `getUserRentalOrders` now paginate through TronGrid `RentResource` events using `meta.links.next` / `meta.fingerprint` instead of stopping after the first 200 events, expose explicit `complete` / `completeness` (`"complete"` | `"incomplete"`) / `cursor` / `pagesScanned` / `unverifiedPairs` metadata (plus optional `eventCursor` to resume), and fail closed when both backend API and event discovery fail rather than returning `total: 0`.
+- **Renewal `durationHours` parameter contract (`JL-068`)**: aligned `rent_energy`, `calculate_energy_rental_price`, and the `rent_energy` prompt to document and preview the actual **additive** renewal semantics (`totalDuration = existingRemaining + additionalDuration`, `durationHours: 0` or omitted keeps current remaining duration; `> 0` extends duration and increases renewal prepayment), sharing `resolveExistingRentalRemainingSeconds` between preview and execution.
+- **Fail-closed energy rental reads & provenance (`JL-069`)**: removed silent hardcoded fallbacks in `getEnergyRentalParams` (`86400`/`0.05`/`50`/`rentPaused: false`), `getRentalRate` (`4e-8`), `getRentInfo` (`hasActiveRental: false`), and `getEnergyRentalDashboard` (`TotalEnergyWeight || 1`). Failed reads now throw explicit errors instead of fabricating quotes or inactive-order status; successful reads include explicit source/provenance metadata, and `getReturnRentalInfo` marks unverified refund breakdown fields as `null` / `unknownFields` when the return-info API is unavailable.
+
 ## [1.1.3] — 2026-08-19
 
 **Theme**: secure energy direct purchase, versioned MCP structured outputs, and market-inventory reconciliation.

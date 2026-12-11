@@ -23,6 +23,57 @@ const TRX_PRECISION = 1e6;
 const TOKEN_PRECISION = 1e18;
 const DEFAULT_FEE_LIMIT = 200_000_000; // 200 TRX
 const TRON_ADDRESS_RE = /^T[1-9A-HJ-NP-Za-km-z]{33}$/;
+const HEX_UINT256_RE = /^[0-9a-fA-F]{64,}$/;
+const DEFAULT_EVENT_SCAN_MAX_PAGES = 25;
+const MIN_NEW_RENTAL_DURATION_SECONDS = 3600; // 1 hour
+
+export type DataCompleteness = "complete" | "incomplete" | "unknown";
+
+export interface EventScanOptions {
+  cursor?: string;
+  maxPages?: number;
+}
+
+export interface EnergyRentalParamsResult {
+  liquidateThreshold: number;
+  feeRatio: number;
+  minFee: number;
+  totalDelegated: number;
+  totalFrozen: number;
+  maxRentable: number;
+  rentPaused: boolean;
+  usageChargeRatio: number;
+  source: "on-chain";
+  hasFallbackDefaults: boolean;
+  fieldSources: {
+    liquidateThreshold: "on-chain";
+    feeRatio: "on-chain";
+    minFee: "on-chain";
+    totalDelegated: "on-chain";
+    totalFrozen: "on-chain";
+    maxRentable: "on-chain";
+    rentPaused: "on-chain";
+    usageChargeRatio: "on-chain" | "nile-protocol-default";
+  };
+}
+
+export interface RentalRateResult {
+  rentalRate: number;
+  stableRate: number;
+  effectiveRate: number;
+  source: "market-proxy-on-chain" | "energy-rate-model-on-chain";
+  isFallback: boolean;
+}
+
+export interface RentInfoResult {
+  securityDeposit: number;
+  rentBalance: number;
+  securityDepositAmount: ReturnType<typeof describeAmount>;
+  rentBalanceAmount: ReturnType<typeof describeAmount>;
+  hasActiveRental: boolean;
+  status: "active" | "inactive";
+  source: "on-chain";
+}
 
 function logEnergyRentalFallback(message: string): void {
   console.warn(`[energy-rental] ${message}`);
@@ -82,6 +133,8 @@ export async function getEnergyRentalDashboard(network = "mainnet") {
           energyUsed: data.energyUsed,
           sTrx1Trx: (1e18 / Number(data.exchangeRate)).toFixed(6),
           trx1sTrx: (Number(data.exchangeRate) / 1e18).toFixed(6),
+          source: "backend-api" as const,
+          isFallback: false,
         };
       }
     } catch (error) {
@@ -96,9 +149,24 @@ export async function getEnergyRentalDashboard(network = "mainnet") {
     undefined,
     "Timed out while loading global energy parameters",
   );
-  const totalEnergyLimit = resource.TotalEnergyLimit || 90_000_000_000;
-  const totalEnergyWeight = resource.TotalEnergyWeight || 1;
+  const totalEnergyLimit = Number(resource?.TotalEnergyLimit);
+  const totalEnergyWeight = Number(resource?.TotalEnergyWeight);
+  if (
+    !Number.isFinite(totalEnergyLimit) ||
+    totalEnergyLimit <= 0 ||
+    !Number.isFinite(totalEnergyWeight) ||
+    totalEnergyWeight <= 0
+  ) {
+    throw new Error(
+      `Failed to read on-chain global energy resources on ${network}: missing TotalEnergyLimit/TotalEnergyWeight`,
+    );
+  }
   const energyStakePerTrx = Math.floor(totalEnergyLimit / totalEnergyWeight);
+  if (!Number.isFinite(energyStakePerTrx) || energyStakePerTrx <= 0) {
+    throw new Error(
+      `Failed to compute energyStakePerTrx from on-chain resources on ${network}`,
+    );
+  }
 
   return {
     trxPrice: 0,
@@ -116,6 +184,8 @@ export async function getEnergyRentalDashboard(network = "mainnet") {
     energyUsed: 0,
     sTrx1Trx: "1",
     trx1sTrx: "1",
+    source: "on-chain-resources" as const,
+    isFallback: network !== "nile",
   };
 }
 
@@ -157,10 +227,12 @@ function decodeUint256(hex: string, offset = 0): bigint {
 
 /**
  * Get contract-level rental parameters (on-chain).
+ * Fail-closed: throws instead of returning hardcoded historical defaults if
+ * core on-chain parameters or rentPaused cannot be read.
  * Adapts to Nile contract differences (e.g., rentPaused() has no params,
- * usageChargeRatio may not exist).
+ * usageChargeRatio() may not exist on the legacy Nile contract).
  */
-export async function getEnergyRentalParams(network = "mainnet") {
+export async function getEnergyRentalParams(network = "mainnet"): Promise<EnergyRentalParamsResult> {
   const addrs = getJustLendAddresses(network);
   const market = addrs.strx.market;
 
@@ -184,29 +256,54 @@ export async function getEnergyRentalParams(network = "mainnet") {
 
     if (
       !liquidateThresholdHex || !feeRatioHex || !minFeeHex ||
-      !totalDelegatedHex || !totalFrozenHex || !maxRentableHex
+      !totalDelegatedHex || !totalFrozenHex || !maxRentableHex ||
+      !HEX_UINT256_RE.test(liquidateThresholdHex) ||
+      !HEX_UINT256_RE.test(feeRatioHex) ||
+      !HEX_UINT256_RE.test(minFeeHex) ||
+      !HEX_UINT256_RE.test(totalDelegatedHex) ||
+      !HEX_UINT256_RE.test(totalFrozenHex) ||
+      !HEX_UINT256_RE.test(maxRentableHex)
     ) {
-      throw new Error("Core contract view calls returned empty result");
+      throw new Error("Core contract view calls returned empty or malformed result");
     }
 
-    // rentPaused: try no-param version first (Nile), then with param (mainnet)
+    // rentPaused: try no-param version first (Nile), then with param (mainnet).
+    // Fail-closed: if both variants fail/return empty, do not assume rentPaused=false.
     let rentPausedHex: string | null = null;
-    rentPausedHex = await viewContractMethod(market, "rentPaused()", [], network).catch(() => null);
-    if (!rentPausedHex) {
-      rentPausedHex = await viewContractMethod(
-        market, "rentPaused(uint256)", [{ type: "uint256", value: 1 }], network,
-      ).catch(() => null);
+    const rentPausedErrors: string[] = [];
+    try {
+      rentPausedHex = await viewContractMethod(market, "rentPaused()", [], network);
+    } catch (err: any) {
+      rentPausedErrors.push(err?.message || String(err));
+    }
+    if (!rentPausedHex || !HEX_UINT256_RE.test(rentPausedHex)) {
+      try {
+        rentPausedHex = await viewContractMethod(
+          market, "rentPaused(uint256)", [{ type: "uint256", value: 1 }], network,
+        );
+      } catch (err: any) {
+        rentPausedErrors.push(err?.message || String(err));
+      }
+    }
+    if (!rentPausedHex || !HEX_UINT256_RE.test(rentPausedHex)) {
+      throw new Error(
+        `Failed to verify rentPaused state on ${network}` +
+        (rentPausedErrors.length ? ` (${rentPausedErrors.join("; ")})` : ""),
+      );
     }
 
-    // usageChargeRatio: may not exist on Nile
-    let usageChargeRatio = 0.5; // default
-    try {
-      const hex = await viewContractMethod(market, "usageChargeRatio()", [], network);
-      if (hex) {
-        usageChargeRatio = Number(decodeUint256(hex)) / TOKEN_PRECISION;
-      }
-    } catch {
-      logEnergyRentalFallback("Using default usage charge ratio.");
+    // usageChargeRatio: required on mainnet; may not exist on legacy Nile contract
+    let usageChargeRatio: number;
+    let usageChargeRatioSource: "on-chain" | "nile-protocol-default" = "on-chain";
+    const usageChargeHex = await viewContractMethod(market, "usageChargeRatio()", [], network);
+    if (usageChargeHex && HEX_UINT256_RE.test(usageChargeHex)) {
+      usageChargeRatio = Number(decodeUint256(usageChargeHex)) / TOKEN_PRECISION;
+    } else if (network === "nile") {
+      logEnergyRentalFallback("usageChargeRatio() not present on Nile market contract; marking explicit nile-protocol-default (0.5).");
+      usageChargeRatio = 0.5;
+      usageChargeRatioSource = "nile-protocol-default";
+    } else {
+      throw new Error(`Failed to read usageChargeRatio() from ${market} on ${network}`);
     }
 
     return {
@@ -216,31 +313,36 @@ export async function getEnergyRentalParams(network = "mainnet") {
       totalDelegated: Number(decodeUint256(totalDelegatedHex)) / TRX_PRECISION,
       totalFrozen: Number(decodeUint256(totalFrozenHex)) / TRX_PRECISION,
       maxRentable: Number(decodeUint256(maxRentableHex)) / TRX_PRECISION,
-      rentPaused: rentPausedHex ? Number(decodeUint256(rentPausedHex)) !== 0 : false,
+      rentPaused: Number(decodeUint256(rentPausedHex)) !== 0,
       usageChargeRatio,
+      source: "on-chain",
+      hasFallbackDefaults: usageChargeRatioSource !== "on-chain",
+      fieldSources: {
+        liquidateThreshold: "on-chain",
+        feeRatio: "on-chain",
+        minFee: "on-chain",
+        totalDelegated: "on-chain",
+        totalFrozen: "on-chain",
+        maxRentable: "on-chain",
+        rentPaused: "on-chain",
+        usageChargeRatio: usageChargeRatioSource,
+      },
     };
-  } catch (error) {
-    logEnergyRentalFallback("Energy rental parameters unavailable; using safe defaults.");
-
-    return {
-      liquidateThreshold: 86400,
-      feeRatio: 0.05,
-      minFee: 50,
-      totalDelegated: 0,
-      totalFrozen: 0,
-      maxRentable: 100_000_000,
-      rentPaused: false,
-      usageChargeRatio: 0.5,
-    };
+  } catch (error: any) {
+    logEnergyRentalFallback(`Energy rental parameters unavailable on ${network}: ${error?.message || String(error)}`);
+    throw new Error(
+      `Failed to read on-chain energy rental parameters on ${network}: ${error?.message || String(error)}`,
+    );
   }
 }
 
 /**
  * Get the rental rate for a given TRX amount.
  * On mainnet: calls _rentalRate/_stableRate on market proxy.
- * On Nile: calls getRentalRate on energyRateModel contract (same as frontend).
+ * On Nile (or if market proxy view methods are unavailable): calls getRentalRate on energyRateModel contract.
+ * Fail-closed: throws instead of returning a hardcoded default rate when live on-chain queries fail.
  */
-export async function getRentalRate(trxAmount: number, network = "mainnet") {
+export async function getRentalRate(trxAmount: number, network = "mainnet"): Promise<RentalRateResult> {
   const addrs = getJustLendAddresses(network);
   const market = addrs.strx.market;
 
@@ -258,14 +360,23 @@ export async function getRentalRate(trxAmount: number, network = "mainnet") {
       ], network).catch(() => null),
     ]);
 
-    if (rentalRateHex && stableRateHex) {
+    if (
+      rentalRateHex && stableRateHex &&
+      HEX_UINT256_RE.test(rentalRateHex) && HEX_UINT256_RE.test(stableRateHex)
+    ) {
       const rentalRate = Number(decodeUint256(rentalRateHex)) / TOKEN_PRECISION;
       const stableRate = Number(decodeUint256(stableRateHex)) / TOKEN_PRECISION;
-      return { rentalRate, stableRate, effectiveRate: Math.max(rentalRate, stableRate) };
+      return {
+        rentalRate,
+        stableRate,
+        effectiveRate: Math.max(rentalRate, stableRate),
+        source: "market-proxy-on-chain",
+        isFallback: false,
+      };
     }
 
-    // Fallback: Nile-style — get totalDelegated/totalFrozen, call energyRateModel
-    logEnergyRentalFallback("Primary rental-rate query unavailable; using fallback estimator.");
+    // Secondary on-chain read (Nile-style): get totalDelegated/totalFrozen, call energyRateModel
+    logEnergyRentalFallback("Primary rental-rate query unavailable; trying on-chain energyRateModel.");
 
     const totalDelegatedHex = await viewContractMethod(
       market, "totalDelegatedOfType(uint256)", [{ type: "uint256", value: 1 }], network,
@@ -274,7 +385,10 @@ export async function getRentalRate(trxAmount: number, network = "mainnet") {
       market, "totalFrozenOfType(uint256)", [{ type: "uint256", value: 1 }], network,
     );
 
-    if (!totalDelegatedHex || !totalFrozenHex) {
+    if (
+      !totalDelegatedHex || !totalFrozenHex ||
+      !HEX_UINT256_RE.test(totalDelegatedHex) || !HEX_UINT256_RE.test(totalFrozenHex)
+    ) {
       throw new Error("Cannot get totalDelegated/totalFrozen for rate calculation");
     }
 
@@ -288,22 +402,36 @@ export async function getRentalRate(trxAmount: number, network = "mainnet") {
     ], network,
     );
 
-    if (!rateHex) {
+    if (!rateHex || !HEX_UINT256_RE.test(rateHex)) {
       throw new Error("energyRateModel.getRentalRate returned empty");
     }
 
     const rate = Number(decodeUint256(rateHex)) / TOKEN_PRECISION;
-    return { rentalRate: rate, stableRate: rate, effectiveRate: rate };
-  } catch (error) {
-    logEnergyRentalFallback("Rental rate unavailable; using default rate.");
-    const defaultRate = 4e-8;
-    return { rentalRate: defaultRate, stableRate: defaultRate, effectiveRate: defaultRate };
+    return {
+      rentalRate: rate,
+      stableRate: rate,
+      effectiveRate: rate,
+      source: "energy-rate-model-on-chain",
+      isFallback: true,
+    };
+  } catch (error: any) {
+    logEnergyRentalFallback(`Rental rate unavailable on ${network}: ${error?.message || String(error)}`);
+    throw new Error(
+      `Failed to read on-chain energy rental rate on ${network}: ${error?.message || String(error)}`,
+    );
   }
 }
 
 // ============================================================================
 // Price Calculation
 // ============================================================================
+
+export interface RentalPriceSources {
+  energyStakePerTrx: "backend-api" | "on-chain-resources";
+  params: "on-chain";
+  usageChargeRatio: "on-chain" | "nile-protocol-default";
+  rate: "market-proxy-on-chain" | "energy-rate-model-on-chain";
+}
 
 export interface RentalPriceEstimate {
   energyAmount: number;
@@ -314,12 +442,17 @@ export interface RentalPriceEstimate {
   totalPrepayment: number;
   securityDeposit: number;
   dailyRentalCost: number;
+  sources: RentalPriceSources;
 }
 
 export interface RenewalPriceEstimate extends RentalPriceEstimate {
   existingTrxAmount: number;
   existingSecurityDeposit: number;
   existingRemainingSeconds: number;
+  existingRemainingHours: number;
+  additionalDurationSeconds: number;
+  additionalDurationHours: number;
+  totalDurationHours: number;
   totalTrxAmount: number;
   renewalPrepayment: number;
 }
@@ -376,6 +509,12 @@ export async function calculateRentalPrice(
     totalPrepayment,
     securityDeposit,
     dailyRentalCost,
+    sources: {
+      energyStakePerTrx: dashboard.source,
+      params: params.source,
+      usageChargeRatio: params.fieldSources.usageChargeRatio,
+      rate: rateInfo.source,
+    },
   };
 }
 
@@ -442,8 +581,18 @@ export async function calculateRenewalPrice(
     existingTrxAmount,
     existingSecurityDeposit,
     existingRemainingSeconds,
+    existingRemainingHours: existingRemainingSeconds / 3600,
+    additionalDurationSeconds,
+    additionalDurationHours: additionalDurationSeconds / 3600,
+    totalDurationHours: totalSeconds / 3600,
     totalTrxAmount,
     renewalPrepayment,
+    sources: {
+      energyStakePerTrx: dashboard.source,
+      params: params.source,
+      usageChargeRatio: params.fieldSources.usageChargeRatio,
+      rate: rateInfo.source,
+    },
   };
 }
 
@@ -451,109 +600,229 @@ export async function calculateRenewalPrice(
 // User Rental Queries
 // ============================================================================
 
+export interface EventOrderScanResult {
+  orders: any[];
+  receiverOrders: any[];
+  complete: boolean;
+  completeness: DataCompleteness;
+  cursor: string | null;
+  pagesScanned: number;
+  unverifiedPairs: number;
+  error?: string;
+}
+
+function extractNextEventPage(
+  meta: any,
+  baseEventUrl: string,
+  allowedOrigin: string,
+): { nextUrl: string | null; nextCursor: string | null } {
+  const rawFingerprint =
+    typeof meta?.fingerprint === "string" && meta.fingerprint.trim()
+      ? meta.fingerprint.trim()
+      : null;
+  const rawNextLink =
+    typeof meta?.links?.next === "string" && meta.links.next.trim()
+      ? meta.links.next.trim()
+      : null;
+
+  if (rawNextLink) {
+    try {
+      const parsed = new URL(rawNextLink, baseEventUrl);
+      const linkFingerprint = parsed.searchParams.get("fingerprint") || rawFingerprint;
+      if (parsed.origin === allowedOrigin) {
+        return {
+          nextUrl: parsed.toString(),
+          nextCursor: linkFingerprint || rawNextLink,
+        };
+      }
+      if (linkFingerprint) {
+        return {
+          nextUrl: `${baseEventUrl}&fingerprint=${encodeURIComponent(linkFingerprint)}`,
+          nextCursor: linkFingerprint,
+        };
+      }
+    } catch {
+      // Fall through to rawFingerprint if next link is malformed
+    }
+  }
+
+  if (rawFingerprint) {
+    return {
+      nextUrl: `${baseEventUrl}&fingerprint=${encodeURIComponent(rawFingerprint)}`,
+      nextCursor: rawFingerprint,
+    };
+  }
+
+  return { nextUrl: null, nextCursor: null };
+}
+
 /**
  * Fallback: scan RentResource events from the market contract via TronGrid v1 API
- * to discover rental orders for a given address, then verify each on-chain.
- * This is used when the backend JustLend API is unavailable (e.g., Nile testnet).
+ * with fingerprint/next-link pagination, then verify each candidate pair on-chain.
+ * Explicitly reports scan completeness, next cursor (if incomplete), and unverified pairs.
  */
-async function getOrdersFromContractEvents(
+export async function getOrdersFromContractEvents(
   address: string,
   network: string,
-): Promise<{ orders: any[]; receiverOrders: any[] }> {
+  options: EventScanOptions = {},
+): Promise<EventOrderScanResult> {
   const tronWeb = getTronWeb(network);
   const addrs = getJustLendAddresses(network);
   const marketAddress = addrs.strx.market;
   const networkConfig = getNetworkConfig(network);
+  const maxPages =
+    typeof options.maxPages === "number" && Number.isInteger(options.maxPages) && options.maxPages > 0
+      ? options.maxPages
+      : DEFAULT_EVENT_SCAN_MAX_PAGES;
 
-  try {
-    // Use TronGrid v1 event API directly (tronWeb.getEventResult is unreliable on Nile)
-    const eventUrl =
-      `${networkConfig.fullNode}/v1/contracts/${marketAddress}/events` +
-      `?event_name=RentResource&only_confirmed=true&limit=200`;
+  const baseEventUrl =
+    `${networkConfig.fullNode}/v1/contracts/${marketAddress}/events` +
+    `?event_name=RentResource&only_confirmed=true&limit=200`;
+  const allowedOrigin = new URL(networkConfig.fullNode).origin;
 
-    const resp = await fetchWithTimeout(eventUrl);
-    const json = await resp.json();
+  let currentUrl: string | null = options.cursor
+    ? `${baseEventUrl}&fingerprint=${encodeURIComponent(options.cursor)}`
+    : baseEventUrl;
+  const seenUrls = new Set<string>();
+  const renterPairs: Array<{ renter: string; receiver: string }> = [];
+  const receiverPairs: Array<{ renter: string; receiver: string }> = [];
+  const seenPairs = new Set<string>();
 
-    if (!json.success || !json.data || !Array.isArray(json.data) || json.data.length === 0) {
-      return { orders: [], receiverOrders: [] };
+  let pagesScanned = 0;
+  let reachedEnd = false;
+  let nextCursor: string | null = null;
+  let scanError: string | undefined;
+
+  const toB58 = (hex: string): string => {
+    if (hex.startsWith("T")) return hex;
+    const cleanHex = hex.replace(/^0x/, "");
+    return tronWeb.address.fromHex("41" + cleanHex);
+  };
+
+  while (currentUrl) {
+    if (seenUrls.has(currentUrl)) {
+      scanError = "TronGrid event pagination returned a repeated cursor";
+      break;
     }
-
-    // Collect unique renter-receiver pairs involving our address
-    const renterPairs: Array<{ renter: string; receiver: string }> = [];
-    const receiverPairs: Array<{ renter: string; receiver: string }> = [];
-    const seenPairs = new Set<string>();
-
-    for (const event of json.data) {
-      const result = event.result || {};
-      // v1 API returns hex addresses (without 41 prefix)
-      const renterHex = result.renter || result._renter || result["0"];
-      const receiverHex = result.receiver || result._receiver || result["1"];
-
-      if (!renterHex || !receiverHex) continue;
-
-      // Convert hex addresses to base58
-      // TronGrid v1 returns "0x..." format, need to convert to "41..." TRON hex first
-      const toB58 = (hex: string): string => {
-        if (hex.startsWith("T")) return hex;
-        const cleanHex = hex.replace(/^0x/, "");
-        return tronWeb.address.fromHex("41" + cleanHex);
-      };
-
-      const renterB58 = toB58(renterHex);
-      const receiverB58 = toB58(receiverHex);
-
-      const pairKey = `${renterB58}-${receiverB58}`;
-      if (seenPairs.has(pairKey)) continue;
-      seenPairs.add(pairKey);
-
-      if (renterB58 === address) {
-        renterPairs.push({ renter: renterB58, receiver: receiverB58 });
-      }
-      if (receiverB58 === address) {
-        receiverPairs.push({ renter: renterB58, receiver: receiverB58 });
-      }
+    if (pagesScanned >= maxPages) {
+      break;
     }
+    seenUrls.add(currentUrl);
 
-    // Verify each pair on-chain to find active rentals
-    const verifyPair = async (pair: { renter: string; receiver: string }) => {
-      try {
-        const info = await getRentInfo(pair.renter, pair.receiver, network);
-        if (info.hasActiveRental) {
-          return {
-            renter: pair.renter,
-            receiver: pair.receiver,
-            rentBalance: info.rentBalance,
-            securityDeposit: info.securityDeposit,
-            hasActiveRental: true,
-            source: "on-chain-event-scan",
-          };
+    try {
+      const resp = await fetchWithTimeout(currentUrl);
+      if (resp && typeof resp.ok === "boolean" && !resp.ok) {
+        throw new Error(`HTTP ${resp.status} from TronGrid events API`);
+      }
+      const json = await resp.json();
+      if (!json || json.success !== true || !Array.isArray(json.data)) {
+        throw new Error("TronGrid events API returned an unsuccessful or malformed payload");
+      }
+
+      pagesScanned += 1;
+
+      for (const event of json.data) {
+        const result = event.result || {};
+        const renterHex = result.renter || result._renter || result["0"];
+        const receiverHex = result.receiver || result._receiver || result["1"];
+        if (!renterHex || !receiverHex) continue;
+
+        const renterB58 = toB58(renterHex);
+        const receiverB58 = toB58(receiverHex);
+        const pairKey = `${renterB58}-${receiverB58}`;
+        if (seenPairs.has(pairKey)) continue;
+        seenPairs.add(pairKey);
+
+        if (renterB58 === address) {
+          renterPairs.push({ renter: renterB58, receiver: receiverB58 });
         }
-      } catch {
-        // skip failed verifications
+        if (receiverB58 === address) {
+          receiverPairs.push({ renter: renterB58, receiver: receiverB58 });
+        }
       }
-      return null;
-    };
 
-    const [renterResults, receiverResults] = await Promise.all([
-      Promise.all(renterPairs.map(verifyPair)),
-      Promise.all(receiverPairs.map(verifyPair)),
-    ]);
+      const nextPage = extractNextEventPage(json.meta, baseEventUrl, allowedOrigin);
+      if (!nextPage.nextUrl) {
+        reachedEnd = true;
+        nextCursor = null;
+        currentUrl = null;
+        break;
+      }
 
-    const activeRenterOrders = renterResults.filter(Boolean);
-    const activeReceiverOrders = receiverResults.filter(Boolean);
-
-    return { orders: activeRenterOrders, receiverOrders: activeReceiverOrders };
-  } catch (error) {
-    logEnergyRentalFallback("Event-based rental order scan failed.");
-    return { orders: [], receiverOrders: [] };
+      nextCursor = nextPage.nextCursor;
+      currentUrl = nextPage.nextUrl;
+    } catch (error: any) {
+      scanError = error?.message || String(error);
+      logEnergyRentalFallback(`Event-based rental order scan stopped on page ${pagesScanned + 1}: ${scanError}`);
+      break;
+    }
   }
+
+  if (pagesScanned === 0 && scanError) {
+    return {
+      orders: [],
+      receiverOrders: [],
+      complete: false,
+      completeness: "unknown",
+      cursor: options.cursor ?? null,
+      pagesScanned: 0,
+      unverifiedPairs: 0,
+      error: scanError,
+    };
+  }
+
+  // Verify each candidate pair on-chain; track verification failures instead of dropping silently.
+  let unverifiedPairs = 0;
+  const verifyPair = async (pair: { renter: string; receiver: string }) => {
+    try {
+      const info = await getRentInfo(pair.renter, pair.receiver, network);
+      if (info.hasActiveRental) {
+        return {
+          renter: pair.renter,
+          receiver: pair.receiver,
+          rentBalance: info.rentBalance,
+          securityDeposit: info.securityDeposit,
+          hasActiveRental: true,
+          source: "on-chain-event-scan",
+        };
+      }
+    } catch (error: any) {
+      unverifiedPairs += 1;
+      logEnergyRentalFallback(
+        `Failed to verify candidate rental pair ${pair.renter} -> ${pair.receiver}: ${error?.message || String(error)}`,
+      );
+    }
+    return null;
+  };
+
+  const [renterResults, receiverResults] = await Promise.all([
+    Promise.all(renterPairs.map(verifyPair)),
+    Promise.all(receiverPairs.map(verifyPair)),
+  ]);
+
+  const activeRenterOrders = renterResults.filter(Boolean);
+  const activeReceiverOrders = receiverResults.filter(Boolean);
+  const complete = reachedEnd && !scanError && unverifiedPairs === 0;
+
+  return {
+    orders: activeRenterOrders,
+    receiverOrders: activeReceiverOrders,
+    complete,
+    completeness: complete ? "complete" : "incomplete",
+    cursor: complete ? null : nextCursor,
+    pagesScanned,
+    unverifiedPairs,
+    ...(scanError ? { error: scanError } : {}),
+  };
 }
 
 /**
  * Get user's rental orders.
  * Strategy:
- * 1. Try the backend API (works on mainnet, may work on Nile)
- * 2. If API fails or returns empty, fall back to on-chain event scanning
+ * 1. Try the backend API (unless an explicit eventCursor is supplied to continue an event scan)
+ * 2. If API fails or returns empty, fall back to paginated on-chain event scanning
+ * 3. Explicitly report source, completeness (complete/incomplete/unknown), and next cursor;
+ *    fail closed when both backend API and event scan fail so errors are never reported as 0 orders.
  */
 export async function getUserRentalOrders(
   address: string,
@@ -561,6 +830,7 @@ export async function getUserRentalOrders(
   page = 0,
   pageSize = 10,
   network = "mainnet",
+  options: EventScanOptions = {},
 ) {
   validateTronAddress(address, "address");
 
@@ -575,80 +845,175 @@ export async function getUserRentalOrders(
   });
 
   let apiSuccess = false;
-  try {
-    const resp = await fetchWithTimeout(`${apiHost}/strx/rent/allOrderList?${params}`);
-    const json = await resp.json();
-    if (json.code !== 0) throw new Error(`API returned code ${json.code}`);
+  let apiError: string | undefined;
 
-    const data = json.data;
-    const renterOrders: any[] = data.orders || [];
-    const receiverOrders: any[] = data.receiverOrders || [];
+  if (!options.cursor) {
+    try {
+      const resp = await fetchWithTimeout(`${apiHost}/strx/rent/allOrderList?${params}`);
+      if (resp && typeof resp.ok === "boolean" && !resp.ok) {
+        throw new Error(`HTTP ${resp.status} from rental order API`);
+      }
+      const json = await resp.json();
+      if (json.code !== 0) throw new Error(`API returned code ${json.code}`);
 
-    // API returned data — check if it's non-empty
-    if (renterOrders.length > 0 || receiverOrders.length > 0) {
+      const data = json.data || {};
+      const renterOrders: any[] = data.orders || [];
+      const receiverOrders: any[] = data.receiverOrders || [];
+
+      if (renterOrders.length > 0 || receiverOrders.length > 0) {
+        apiSuccess = true;
+        const selfRentalOrders = renterOrders.filter((o: any) => o.renter === o.receiver);
+
+        if (type === "renter") {
+          return {
+            total: data.total || renterOrders.length,
+            receiverTotal: 0,
+            orders: renterOrders,
+            receiverOrders: [],
+            source: "backend-api" as const,
+            complete: true,
+            completeness: "complete" as DataCompleteness,
+            cursor: null,
+          };
+        }
+        if (type === "receiver") {
+          const merged = [...receiverOrders, ...selfRentalOrders];
+          return {
+            total: 0,
+            receiverTotal: merged.length,
+            orders: [],
+            receiverOrders: merged,
+            source: "backend-api" as const,
+            complete: true,
+            completeness: "complete" as DataCompleteness,
+            cursor: null,
+          };
+        }
+
+        const mergedReceiverOrders = [...receiverOrders, ...selfRentalOrders];
+        return {
+          total: data.total || renterOrders.length,
+          receiverTotal: mergedReceiverOrders.length,
+          orders: renterOrders,
+          receiverOrders: mergedReceiverOrders,
+          source: "backend-api" as const,
+          complete: true,
+          completeness: "complete" as DataCompleteness,
+          cursor: null,
+        };
+      }
+      // API succeeded and returned empty — also run event scan to handle networks where API lacks indexing
       apiSuccess = true;
-      const selfRentalOrders = renterOrders.filter((o: any) => o.renter === o.receiver);
-
-      if (type === "renter") {
-        return { total: data.total || 0, receiverTotal: 0, orders: renterOrders, receiverOrders: [] };
-      }
-      if (type === "receiver") {
-        const merged = [...receiverOrders, ...selfRentalOrders];
-        return { total: 0, receiverTotal: merged.length, orders: [], receiverOrders: merged };
-      }
-
-      const mergedReceiverOrders = [...receiverOrders, ...selfRentalOrders];
-      return {
-        total: data.total || 0,
-        receiverTotal: mergedReceiverOrders.length,
-        orders: renterOrders,
-        receiverOrders: mergedReceiverOrders,
-      };
+    } catch (error: any) {
+      apiError = error?.message || String(error);
+      logEnergyRentalFallback(`Rental order API unavailable (${apiError}); trying paginated on-chain discovery.`);
     }
-    // API returned empty — may be legitimate or API limitation, fall through to event scan
-    apiSuccess = true; // API worked, just returned empty
-  } catch (error) {
-    logEnergyRentalFallback("Rental order API unavailable; trying on-chain discovery.");
   }
 
-  // Fallback: scan contract events to discover active orders
-  const eventOrders = await getOrdersFromContractEvents(address, network);
+  // Fallback: paginated scan of contract events to discover active orders
+  const eventOrders = await getOrdersFromContractEvents(address, network, options);
 
-  if (eventOrders.orders.length > 0 || eventOrders.receiverOrders.length > 0) {
-    if (type === "renter") {
-      return { total: eventOrders.orders.length, receiverTotal: 0, orders: eventOrders.orders, receiverOrders: [], source: "on-chain-event-scan" };
+  const filteredRenterOrders = type === "receiver" ? [] : eventOrders.orders;
+  const filteredReceiverOrders = type === "renter" ? [] : eventOrders.receiverOrders;
+
+  if (filteredRenterOrders.length > 0 || filteredReceiverOrders.length > 0) {
+    if (eventOrders.complete) {
+      return {
+        total: filteredRenterOrders.length,
+        receiverTotal: filteredReceiverOrders.length,
+        orders: filteredRenterOrders,
+        receiverOrders: filteredReceiverOrders,
+        source: "on-chain-event-scan" as const,
+        complete: true,
+        completeness: "complete" as DataCompleteness,
+        cursor: null,
+        pagesScanned: eventOrders.pagesScanned,
+        unverifiedPairs: 0,
+      };
     }
-    if (type === "receiver") {
-      return { total: 0, receiverTotal: eventOrders.receiverOrders.length, orders: [], receiverOrders: eventOrders.receiverOrders, source: "on-chain-event-scan" };
-    }
+
     return {
-      total: eventOrders.orders.length,
-      receiverTotal: eventOrders.receiverOrders.length,
-      orders: eventOrders.orders,
-      receiverOrders: eventOrders.receiverOrders,
-      source: "on-chain-event-scan",
+      total: null,
+      receiverTotal: null,
+      scannedOrderCount: filteredRenterOrders.length,
+      scannedReceiverOrderCount: filteredReceiverOrders.length,
+      orders: filteredRenterOrders,
+      receiverOrders: filteredReceiverOrders,
+      source: "on-chain-event-scan" as const,
+      complete: false,
+      completeness: "incomplete" as DataCompleteness,
+      cursor: eventOrders.cursor,
+      pagesScanned: eventOrders.pagesScanned,
+      unverifiedPairs: eventOrders.unverifiedPairs,
+      warning:
+        "On-chain event scan did not complete all pages or could not verify every candidate pair; additional active orders may exist.",
     };
   }
 
-  // Both API and event scan returned empty
-  return {
-    total: 0,
-    receiverTotal: 0,
-    orders: [],
-    receiverOrders: [],
-    source: apiSuccess ? "api-empty" : "all-fallbacks-exhausted",
-  };
+  if (apiSuccess && !options.cursor) {
+    return {
+      total: 0,
+      receiverTotal: 0,
+      orders: [],
+      receiverOrders: [],
+      source: "api-empty" as const,
+      complete: true,
+      completeness: "complete" as DataCompleteness,
+      cursor: null,
+      fallbackCompleteness: eventOrders.completeness,
+    };
+  }
+
+  if (eventOrders.completeness === "complete") {
+    return {
+      total: 0,
+      receiverTotal: 0,
+      orders: [],
+      receiverOrders: [],
+      source: "on-chain-event-scan" as const,
+      complete: true,
+      completeness: "complete" as DataCompleteness,
+      cursor: null,
+      pagesScanned: eventOrders.pagesScanned,
+      unverifiedPairs: 0,
+    };
+  }
+
+  if (eventOrders.completeness === "incomplete") {
+    return {
+      total: null,
+      receiverTotal: null,
+      scannedOrderCount: 0,
+      scannedReceiverOrderCount: 0,
+      orders: [],
+      receiverOrders: [],
+      source: "on-chain-event-scan" as const,
+      complete: false,
+      completeness: "incomplete" as DataCompleteness,
+      cursor: eventOrders.cursor,
+      pagesScanned: eventOrders.pagesScanned,
+      unverifiedPairs: eventOrders.unverifiedPairs,
+      warning:
+        "Backend API unavailable and on-chain event scan was incomplete; cannot conclude there are no active rental orders. Pass eventCursor to continue scanning or query get_energy_rent_info directly.",
+    };
+  }
+
+  throw new Error(
+    `Failed to load user energy rental orders on ${network}; order state is unknown ` +
+    `(backend API: ${apiError || "skipped"}; event scan: ${eventOrders.error || "unavailable"})`,
+  );
 }
 
 /**
  * Get on-chain rental info for a renter-receiver pair.
- * Uses low-level triggerSmartContract to avoid ABI mismatch on Nile.
+ * Fail-closed: throws an explicit error when on-chain reads fail or return empty
+ * instead of silently returning hasActiveRental=false.
  */
 export async function getRentInfo(
   renterAddress: string,
   receiverAddress: string,
   network = "mainnet",
-) {
+): Promise<RentInfoResult> {
   validateTronAddress(renterAddress, "renter address");
   validateTronAddress(receiverAddress, "receiver address");
   const addrs = getJustLendAddresses(network);
@@ -669,10 +1034,18 @@ export async function getRentInfo(
       ], network),
     ]);
 
-    const securityDepositRaw = rentInfoHex ? decodeUint256(rentInfoHex, 0) : 0n;
-    const rentBalanceRaw = rentalsHex ? decodeUint256(rentalsHex, 0) : 0n;
+    if (
+      !rentInfoHex || !rentalsHex ||
+      !HEX_UINT256_RE.test(rentInfoHex) || !HEX_UINT256_RE.test(rentalsHex)
+    ) {
+      throw new Error("On-chain getRentInfo/rentals returned empty or malformed payload");
+    }
+
+    const securityDepositRaw = decodeUint256(rentInfoHex, 0);
+    const rentBalanceRaw = decodeUint256(rentalsHex, 0);
     const securityDeposit = Number(securityDepositRaw) / TRX_PRECISION;
     const rentBalance = Number(rentBalanceRaw) / TRX_PRECISION;
+    const hasActiveRental = rentBalance > 0;
 
     return {
       securityDeposit,
@@ -680,25 +1053,71 @@ export async function getRentInfo(
       // Self-describing amounts (TRX, 6 decimals) from the raw sun values.
       securityDepositAmount: describeAmount(securityDepositRaw, 6, "TRX"),
       rentBalanceAmount: describeAmount(rentBalanceRaw, 6, "TRX"),
-      hasActiveRental: rentBalance > 0,
+      hasActiveRental,
+      status: hasActiveRental ? "active" : "inactive",
+      source: "on-chain",
     };
-  } catch (error) {
-    logEnergyRentalFallback("Rental status lookup failed; assuming no active rental.");
-    return {
-      securityDeposit: 0,
-      rentBalance: 0,
-      securityDepositAmount: describeAmount(0n, 6, "TRX"),
-      rentBalanceAmount: describeAmount(0n, 6, "TRX"),
-      hasActiveRental: false,
-    };
+  } catch (error: any) {
+    logEnergyRentalFallback(
+      `Rental status lookup failed for ${renterAddress} -> ${receiver} on ${network}: ${error?.message || String(error)}`,
+    );
+    throw new Error(
+      `Failed to verify on-chain energy rental state for ${renterAddress} -> ${receiver} on ${network}; ` +
+      `rental status is unknown: ${error?.message || String(error)}`,
+    );
   }
 }
 
 /**
- * Get return rental info from the API, fallback to on-chain estimates if API fails.
+ * Resolve remaining seconds for an existing active rental.
+ * Used identically by both calculate_energy_rental_price (preview) and rentEnergy (execution).
  */
+export async function resolveExistingRentalRemainingSeconds(
+  renterAddress: string,
+  receiverAddress: string,
+  existingRental: Pick<RentInfoResult, "rentBalance" | "securityDeposit">,
+  network = "mainnet",
+): Promise<{ remainingSeconds: number; source: "backend-api" | "on-chain-estimate" }> {
+  try {
+    const orders = await getUserRentalOrders(renterAddress, "renter", 0, 50, network);
+    const matchingOrder = orders.orders.find(
+      (o: any) => o.receiver === receiverAddress && o.renter === renterAddress,
+    );
+    if (matchingOrder && matchingOrder.canRentSeconds !== undefined && matchingOrder.canRentSeconds !== null) {
+      const parsed = Number(matchingOrder.canRentSeconds);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return { remainingSeconds: parsed, source: "backend-api" };
+      }
+    }
+  } catch (error: any) {
+    logEnergyRentalFallback(
+      `Order list unavailable when resolving remaining seconds (${error?.message || String(error)}); falling back to verified on-chain estimate.`,
+    );
+  }
+
+  logEnergyRentalFallback("Calculating remaining rental time from verified on-chain state.");
+  const params = await getEnergyRentalParams(network);
+  const rateInfo = await getRentalRate(existingRental.rentBalance, network);
+  const rate = rateInfo.effectiveRate;
+  const currentFee = Math.max(params.minFee, existingRental.rentBalance * params.feeRatio);
+
+  let remainingSeconds = 0;
+  const unUsageChargeRent = existingRental.securityDeposit - currentFee;
+  if (unUsageChargeRent > 0 && existingRental.rentBalance > 0 && rate > 0) {
+    remainingSeconds =
+      (unUsageChargeRent / (existingRental.rentBalance * rate)) -
+      (86400 * (1 - params.usageChargeRatio)) -
+      params.liquidateThreshold;
+  }
+  return {
+    remainingSeconds: Math.max(0, Math.floor(remainingSeconds)),
+    source: "on-chain-estimate",
+  };
+}
+
 /**
- * Get return rental info from the API, fallback to on-chain estimates if API fails or in Nile.
+ * Get return rental info from the API; when the API is unavailable, return verified on-chain
+ * deposit/delegation bounds and mark unverified refund breakdown fields as null/unknown.
  */
 export async function getReturnRentalInfo(
   renter: string,
@@ -716,6 +1135,9 @@ export async function getReturnRentalInfo(
 
     try {
       const apiResp = await fetchWithTimeout(`${apiHost}/strx/rent/quit?${params}`);
+      if (apiResp && typeof apiResp.ok === "boolean" && !apiResp.ok) {
+        throw new Error(`HTTP ${apiResp.status} from return-info API`);
+      }
       const json = await apiResp.json();
       if (json.code === 0 && json.data) {
         const data = json.data;
@@ -731,25 +1153,40 @@ export async function getReturnRentalInfo(
           rentAmount: Number(data.rentAmount || 0) / TRX_PRECISION,
           unrecoveredEnergyAmount: Number(data.unrecoveredEnergyAmount || 0),
           estimatedRefundTrx: (securityDeposit + rentRemain) / TRX_PRECISION,
+          source: "backend-api" as const,
+          isEstimateComplete: true,
+          unknownFields: [] as string[],
         };
       }
     } catch (error) {
-      logEnergyRentalFallback("Return-info API unavailable; using on-chain estimate.");
+      logEnergyRentalFallback("Return-info API unavailable; returning verified on-chain bounds only.");
     }
   }
 
-  // Pure On-chain fallback
+  // On-chain upper bound only: do not fabricate zeros for unverified refund breakdown fields
   return {
     hasActiveRental: onChainInfo.hasActiveRental,
     delegatedTrx: onChainInfo.rentBalance,
     securityDeposit: onChainInfo.securityDeposit,
-    rentRemain: 0,
-    usageRental: 0,
-    dailyRent: 0,
-    rentAmount: 0,
-    unrecoveredEnergyAmount: 0,
-    // The securityDeposit serves as the maximum possible refund upper-bound.
-    estimatedRefundTrx: onChainInfo.securityDeposit,
+    rentRemain: null,
+    usageRental: null,
+    dailyRent: null,
+    rentAmount: null,
+    unrecoveredEnergyAmount: null,
+    estimatedRefundTrx: null,
+    maxPossibleRefundTrx: onChainInfo.securityDeposit,
+    source: "on-chain-upper-bound" as const,
+    isEstimateComplete: false,
+    unknownFields: [
+      "rentRemain",
+      "usageRental",
+      "dailyRent",
+      "rentAmount",
+      "unrecoveredEnergyAmount",
+      "estimatedRefundTrx",
+    ],
+    warning:
+      "Return-info API unavailable; only on-chain delegatedTrx and securityDeposit are verified. Exact refund depends on unrecovered energy and remaining rent.",
   };
 }
 
@@ -759,7 +1196,7 @@ export async function getReturnRentalInfo(
 
 /**
  * Rent energy for a receiver address.
- * Automatically handles backend API failures for remaining duration via on-chain calculation fallback.
+ * For renewals, durationSeconds (if > 0) is ADDED on top of the existing order's remaining duration.
  */
 export async function rentEnergy(
   receiverAddress: string,
@@ -768,6 +1205,9 @@ export async function rentEnergy(
   network = "mainnet",
 ) {
   validateTronAddress(receiverAddress, "receiver address");
+  if (durationSeconds !== undefined && (!Number.isFinite(durationSeconds) || durationSeconds < 0)) {
+    throw new Error("durationSeconds must be a non-negative number");
+  }
 
   const tronWebForCheck = await getSigningClient(network);
   const walletAddress = tronWebForCheck.defaultAddress.base58 as string;
@@ -775,49 +1215,34 @@ export async function rentEnergy(
   const isRenewal = existingRental.hasActiveRental;
 
   let priceEstimate: RentalPriceEstimate;
+  let existingRemainingSeconds = 0;
+  let additionalDurationSeconds = 0;
 
   if (isRenewal) {
-    let remainingSeconds = 0;
-
-    // 1. Try backend API first
-    const orders = await getUserRentalOrders(walletAddress, "renter", 0, 50, network);
-    const matchingOrder = orders.orders.find(
-      (o: any) => o.receiver === receiverAddress && o.renter === walletAddress,
+    const resolvedRemaining = await resolveExistingRentalRemainingSeconds(
+      walletAddress,
+      receiverAddress,
+      existingRental,
+      network,
     );
+    existingRemainingSeconds = resolvedRemaining.remainingSeconds;
+    additionalDurationSeconds = durationSeconds || 0;
 
-    if (matchingOrder && matchingOrder.canRentSeconds) {
-      remainingSeconds = Number(matchingOrder.canRentSeconds);
-    } else {
-      // 2. Pure On-chain Fallback calculation if API fails
-      logEnergyRentalFallback("Calculating remaining rental time from on-chain state.");
-      const params = await getEnergyRentalParams(network);
-      const rateInfo = await getRentalRate(existingRental.rentBalance, network);
-      const rate = rateInfo.effectiveRate;
-      const currentFee = Math.max(params.minFee, existingRental.rentBalance * params.feeRatio);
-
-      const unUsageChargeRent = existingRental.securityDeposit - currentFee;
-      if (unUsageChargeRent > 0 && existingRental.rentBalance > 0 && rate > 0) {
-        remainingSeconds = (unUsageChargeRent / (existingRental.rentBalance * rate)) -
-          (86400 * (1 - params.usageChargeRatio)) - params.liquidateThreshold;
-      }
-      remainingSeconds = Math.max(0, Math.floor(remainingSeconds));
-    }
-
-    if (remainingSeconds <= 0 && (!durationSeconds || durationSeconds <= 0)) {
-      throw new Error("Existing rental is expired. Please specify durationSeconds to extend.");
+    if (existingRemainingSeconds <= 0 && additionalDurationSeconds <= 0) {
+      throw new Error("Existing rental is expired. Please specify durationSeconds (> 0) to extend.");
     }
 
     priceEstimate = await calculateRenewalPrice(
       energyAmount,
       existingRental.rentBalance,
       existingRental.securityDeposit,
-      remainingSeconds,
-      durationSeconds || 0, // Fallback/CLI users might want to add more time
+      existingRemainingSeconds,
+      additionalDurationSeconds,
       network,
     );
   } else {
-    if (!durationSeconds || durationSeconds <= 0) {
-      throw new Error("durationSeconds is required for new rentals");
+    if (!durationSeconds || durationSeconds < MIN_NEW_RENTAL_DURATION_SECONDS) {
+      throw new Error("durationSeconds (minimum 3600 = 1 hour) is required for new rentals");
     }
     if (energyAmount < 300000) {
       throw new Error("Minimum energy amount for new rentals is 300,000. For renewals, minimum is 50,000.");
@@ -877,6 +1302,14 @@ export async function rentEnergy(
     totalPrepayment: priceEstimate.totalPrepayment,
     durationSeconds: priceEstimate.durationSeconds,
     isRenewal,
+    ...(isRenewal
+      ? {
+          existingRemainingSeconds,
+          additionalDurationSeconds,
+          totalDurationSeconds: priceEstimate.durationSeconds,
+        }
+      : {}),
+    sources: priceEstimate.sources,
   };
 }
 
