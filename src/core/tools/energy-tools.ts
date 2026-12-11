@@ -207,7 +207,9 @@ export function registerEnergyTools(server: McpServer) {
     {
       description:
         "Get JustLend energy rental market dashboard data including TRX price, exchange rate, " +
-        "total APY, energy per TRX, total supply, and other market parameters.",
+        "total APY, energy per TRX, total supply, and other market parameters. " +
+        "On Nile or when the backend API is unavailable, falls back to on-chain global resources (energyStakePerTrx, energyLimit) " +
+        "with isFallback=true, isPartial=true, and unread fields set to null (listed in unknownFields).",
       inputSchema: {
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
@@ -227,8 +229,9 @@ export function registerEnergyTools(server: McpServer) {
     "get_energy_rental_params",
     {
       description:
-        "Get on-chain energy rental parameters: liquidation threshold, fee ratio, min fee, " +
-        "total delegated/frozen TRX, max rentable amount, rent paused status, usage charge ratio.",
+        "Get verified on-chain energy rental parameters: liquidation threshold, fee ratio, min fee, " +
+        "total delegated/frozen TRX, max rentable amount, rent paused status, and usage charge ratio. " +
+        "Fails closed on mainnet and Nile if any on-chain parameter cannot be read.",
       inputSchema: {
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
@@ -249,14 +252,15 @@ export function registerEnergyTools(server: McpServer) {
     {
       description:
         "Calculate the cost to rent a specific amount of energy for a given duration from verified live on-chain inputs (fails closed if live parameters, rates, or existing-order state cannot be verified). " +
-        "Returns TRX amount needed, rental rate, fee, total prepayment, security deposit, daily cost, and per-field data sources. " +
+        "Returns TRX amount needed, rental rate, fee, total prepayment, security deposit, daily cost, per-field data sources, and safe rentEnergyParams. " +
         "For NEW rentals: provide energyAmount (min 300,000) and durationHours (min 1). " +
         "For RENEWALS (existing active rental to receiverAddress): provide energyAmount (min 50,000) and receiverAddress. " +
         "durationHours is OPTIONAL and ADDITIVE for renewals (default 0 = keep existing remaining duration; > 0 adds hours on top of remaining duration and increases renewal prepayment). " +
+        "The returned durationHours ALWAYS matches the additive input safe to pass directly to rent_energy (totalDurationHours reports existingRemainingHours + additionalDurationHours). " +
         "Review added duration, total duration, and prepayment before calling rent_energy.",
       inputSchema: {
-        energyAmount: z.coerce.number().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
-        durationHours: z.coerce.number().min(0).optional().describe("Rental duration in hours. Required for new rentals (minimum 1). Optional and ADDITIVE for renewals (default 0 = no additional time; > 0 adds hours to existing remaining duration and increases prepayment)."),
+        energyAmount: z.coerce.number().finite().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
+        durationHours: z.coerce.number().finite().min(0).optional().describe("Rental duration in hours. Required for new rentals (minimum 1). Optional and ADDITIVE for renewals (default 0 = no additional time; > 0 adds hours to existing remaining duration and increases prepayment)."),
         receiverAddress: tronAddress("Receiver address. If provided, checks for existing rental to calculate renewal cost.").optional(),
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
@@ -292,7 +296,8 @@ export function registerEnergyTools(server: McpServer) {
               additionalSeconds,
               network,
             );
-            const totalDurationHours = estimate.durationSeconds / 3600;
+            const totalDurationSeconds = estimate.totalDurationSeconds ?? (remainingSeconds + additionalSeconds);
+            const totalDurationHours = totalDurationSeconds / 3600;
             const existingRemainingHours = remainingSeconds / 3600;
             return {
               content: [{
@@ -303,8 +308,16 @@ export function registerEnergyTools(server: McpServer) {
                   existingRemainingHours,
                   additionalDurationSeconds: additionalSeconds,
                   additionalDurationHours: additionalHours,
+                  totalDurationSeconds,
                   totalDurationHours,
-                  durationHours: totalDurationHours,
+                  durationSeconds: additionalSeconds,
+                  durationHours: additionalHours,
+                  rentEnergyParams: {
+                    receiverAddress,
+                    energyAmount,
+                    durationHours: additionalHours,
+                    network,
+                  },
                   remainingSecondsSource: resolvedRemaining.source,
                   summary:
                     `Renewal preview: adding ${energyAmount} energy and +${additionalHours.toFixed(2)}h ` +
@@ -312,7 +325,8 @@ export function registerEnergyTools(server: McpServer) {
                     `costs ~${estimate.renewalPrepayment.toFixed(2)} TRX prepayment ` +
                     `(existing deposit: ${estimate.existingSecurityDeposit.toFixed(2)} TRX, ` +
                     `existing TRX: ${estimate.existingTrxAmount.toFixed(2)}, ` +
-                    `total TRX after: ${estimate.totalTrxAmount}). Confirm before calling rent_energy.`,
+                    `total TRX after: ${estimate.totalTrxAmount}). ` +
+                    `Confirm before calling rent_energy with durationHours=${additionalHours} (do not pass totalDurationHours).`,
                 }, null, 2)
               }]
             };
@@ -320,6 +334,9 @@ export function registerEnergyTools(server: McpServer) {
         }
 
         // New rental calculation
+        if (energyAmount < 300000) {
+          throw new Error("Minimum energy amount for new rentals is 300,000. For renewals, minimum is 50,000.");
+        }
         if (!durationHours || durationHours < 1) {
           throw new Error("durationHours is required (minimum 1) for new rentals");
         }
@@ -330,8 +347,16 @@ export function registerEnergyTools(server: McpServer) {
             type: "text", text: JSON.stringify({
               ...estimate,
               isRenewal: false,
+              durationSeconds,
               durationHours,
+              totalDurationSeconds: durationSeconds,
               totalDurationHours: durationHours,
+              rentEnergyParams: {
+                ...(receiverAddress ? { receiverAddress } : {}),
+                energyAmount,
+                durationHours,
+                network,
+              },
               summary: `Renting ${energyAmount} energy for ${durationHours} hours costs ~${estimate.totalPrepayment.toFixed(2)} TRX ` +
                 `(daily: ${estimate.dailyRentalCost.toFixed(2)} TRX, deposit: ${estimate.securityDeposit.toFixed(2)} TRX)`,
             }, null, 2)
@@ -347,10 +372,10 @@ export function registerEnergyTools(server: McpServer) {
     "get_energy_rental_rate",
     {
       description:
-        "Get the current energy rental rate for a given TRX amount. " +
-        "Returns rental rate, stable rate, and effective rate (max of both).",
+        "Get the current energy rental rate for a given TRX amount from the Market Proxy contract. " +
+        "Requires both _rentalRate and _stableRate on-chain and returns rentalRate, stableRate, and effectiveRate (max of both); fails closed if either read fails.",
       inputSchema: {
-        trxAmount: z.number().min(0).describe("TRX amount to check rate for (0 for base rate)"),
+        trxAmount: z.number().finite().min(0).describe("TRX amount to check rate for (0 for base rate)"),
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
       annotations: { title: "Energy Rental Rate", readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -371,7 +396,8 @@ export function registerEnergyTools(server: McpServer) {
       description:
         "Get a user's energy rental orders from JustLend. Can filter by role: " +
         "'renter' (orders where user is renting out), 'receiver' (orders where user receives energy), or 'all'. " +
-        "When the backend API is unavailable, falls back to paginated on-chain RentResource event scanning and explicitly reports completeness ('complete' | 'incomplete') and next cursor.",
+        "On Nile, when eventCursor is provided, or when the mainnet backend API fails, uses paginated on-chain RentResource event scanning and explicitly reports completeness ('complete' | 'incomplete'), reachedEnd, isResumedSlice, and next cursor. " +
+        "Resumed eventCursor slices always report total=null and receiverTotal=null (use scannedOrderCount/scannedReceiverOrderCount and merge across slices).",
       inputSchema: {
         address: tronAddress("Address to query. Default: configured wallet").optional(),
         type: z.enum(["renter", "receiver", "all"]).optional().describe("Filter by role. Default: all"),
@@ -458,12 +484,12 @@ export function registerEnergyTools(server: McpServer) {
         "For RENEWALS (existing active rental to the same receiver): durationHours is OPTIONAL and ADDITIVE — " +
         "omit or pass 0 to keep the existing order's remaining duration, or pass > 0 to ADD extra hours onto the remaining duration " +
         "(totalDuration = existingRemaining + durationHours, included in renewal prepayment). Minimum energy for renewal is 50,000. " +
-        "Always preview first with calculate_energy_rental_price (passing receiverAddress and the same durationHours) and confirm added duration, total duration, and prepayment before calling rent_energy. " +
+        "Always preview first with calculate_energy_rental_price (passing receiverAddress and the same durationHours — use the preview's durationHours or rentEnergyParams, never totalDurationHours) and confirm added duration, total duration, and prepayment before calling rent_energy. " +
         "Pre-checks: rental not paused, amount within limits, sufficient TRX balance.",
       inputSchema: {
         receiverAddress: tronAddress("Address that will receive the energy"),
-        energyAmount: z.coerce.number().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
-        durationHours: z.coerce.number().min(0).optional().describe("Rental duration in hours. Required for NEW rentals (minimum 1 hour). For RENEWALS: optional ADDITIONAL hours added to the existing order's remaining duration (0 or omitted = keep current remaining duration; > 0 extends total duration and increases renewal prepayment; required > 0 if expired)."),
+        energyAmount: z.coerce.number().finite().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
+        durationHours: z.coerce.number().finite().min(0).optional().describe("Rental duration in hours. Required for NEW rentals (minimum 1 hour). For RENEWALS: optional ADDITIONAL hours added to the existing order's remaining duration (0 or omitted = keep current remaining duration; > 0 extends total duration and increases renewal prepayment; required > 0 if expired)."),
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
       annotations: { title: "Rent Energy", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },

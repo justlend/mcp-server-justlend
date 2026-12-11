@@ -339,7 +339,7 @@ Present as a structured portfolio report with clear sections, numbers, and actio
 6. Only after the user confirms the preview above, call the \`rent_energy\` tool with:
    - receiverAddress='${receiverAddress}'
    - energyAmount=${energyAmount}
-   - durationHours matching the confirmed preview (\`${durationDays} * 24\` for new rentals; \`0\`/omitted or confirmed additional hours for renewals)
+   - durationHours matching the preview's \`durationHours\` / \`rentEnergyParams.durationHours\` (NOT \`totalDurationHours\`: \`${durationDays} * 24\` for new rentals; \`0\`/omitted or confirmed additional hours for renewals)
 
 ## Post-Rental Verification
 7. Call the \`get_energy_rent_info\` tool to confirm the rental is active.

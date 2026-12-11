@@ -665,7 +665,7 @@ Consume `structuredContent` when available; older clients may continue parsing t
 **Energy Rental Dashboard**
 - **Side effect**: 🟢 Read-only (Safe / Network Read)
 - **annotations**: idempotent: true · openWorld: true
-- **Description**: Get JustLend energy rental market dashboard data including TRX price, exchange rate, total APY, energy per TRX, total supply, and other market parameters.
+- **Description**: Get JustLend energy rental market dashboard data including TRX price, exchange rate, total APY, energy per TRX, total supply, and other market parameters. On Nile or when the backend API is unavailable, falls back to on-chain global resources (energyStakePerTrx, energyLimit) with isFallback=true, isPartial=true, and unread fields set to null (listed in unknownFields).
 - **Output schema**: common structured envelope v1.0.0 (`schemaVersion`, `tool`, `result`)
 
 | Param | Type | Required | Default | Description |
@@ -677,7 +677,7 @@ Consume `structuredContent` when available; older clients may continue parsing t
 **Energy Rental Parameters**
 - **Side effect**: 🟢 Read-only (Safe / Network Read)
 - **annotations**: idempotent: true · openWorld: true
-- **Description**: Get on-chain energy rental parameters: liquidation threshold, fee ratio, min fee, total delegated/frozen TRX, max rentable amount, rent paused status, usage charge ratio.
+- **Description**: Get verified on-chain energy rental parameters: liquidation threshold, fee ratio, min fee, total delegated/frozen TRX, max rentable amount, rent paused status, and usage charge ratio. Fails closed on mainnet and Nile if any on-chain parameter cannot be read.
 - **Output schema**: common structured envelope v1.0.0 (`schemaVersion`, `tool`, `result`)
 
 | Param | Type | Required | Default | Description |
@@ -689,7 +689,7 @@ Consume `structuredContent` when available; older clients may continue parsing t
 **Calculate Energy Rental Price**
 - **Side effect**: 🟢 Read-only (Safe / Network Read)
 - **annotations**: idempotent: false · openWorld: true
-- **Description**: Calculate the cost to rent a specific amount of energy for a given duration from verified live on-chain inputs (fails closed if live parameters, rates, or existing-order state cannot be verified). Returns TRX amount needed, rental rate, fee, total prepayment, security deposit, daily cost, and per-field data sources. For NEW rentals: provide energyAmount (min 300,000) and durationHours (min 1). For RENEWALS (existing active rental to receiverAddress): provide energyAmount (min 50,000) and receiverAddress. durationHours is OPTIONAL and ADDITIVE for renewals (default 0 = keep existing remaining duration; > 0 adds hours on top of remaining duration and increases renewal prepayment). Review added duration, total duration, and prepayment before calling rent_energy.
+- **Description**: Calculate the cost to rent a specific amount of energy for a given duration from verified live on-chain inputs (fails closed if live parameters, rates, or existing-order state cannot be verified). Returns TRX amount needed, rental rate, fee, total prepayment, security deposit, daily cost, per-field data sources, and safe rentEnergyParams. For NEW rentals: provide energyAmount (min 300,000) and durationHours (min 1). For RENEWALS (existing active rental to receiverAddress): provide energyAmount (min 50,000) and receiverAddress. durationHours is OPTIONAL and ADDITIVE for renewals (default 0 = keep existing remaining duration; > 0 adds hours on top of remaining duration and increases renewal prepayment). The returned durationHours ALWAYS matches the additive input safe to pass directly to rent_energy (totalDurationHours reports existingRemainingHours + additionalDurationHours). Review added duration, total duration, and prepayment before calling rent_energy.
 - **Output schema**: common structured envelope v1.0.0 (`schemaVersion`, `tool`, `result`)
 
 | Param | Type | Required | Default | Description |
@@ -704,7 +704,7 @@ Consume `structuredContent` when available; older clients may continue parsing t
 **Energy Rental Rate**
 - **Side effect**: 🟢 Read-only (Safe / Network Read)
 - **annotations**: idempotent: false · openWorld: true
-- **Description**: Get the current energy rental rate for a given TRX amount. Returns rental rate, stable rate, and effective rate (max of both).
+- **Description**: Get the current energy rental rate for a given TRX amount from the Market Proxy contract. Requires both _rentalRate and _stableRate on-chain and returns rentalRate, stableRate, and effectiveRate (max of both); fails closed if either read fails.
 - **Output schema**: common structured envelope v1.0.0 (`schemaVersion`, `tool`, `result`)
 
 | Param | Type | Required | Default | Description |
@@ -717,7 +717,7 @@ Consume `structuredContent` when available; older clients may continue parsing t
 **User Energy Rental Orders**
 - **Side effect**: 🟢 Read-only (Safe / Network Read)
 - **annotations**: idempotent: false · openWorld: true
-- **Description**: Get a user's energy rental orders from JustLend. Can filter by role: 'renter' (orders where user is renting out), 'receiver' (orders where user receives energy), or 'all'. When the backend API is unavailable, falls back to paginated on-chain RentResource event scanning and explicitly reports completeness ('complete' | 'incomplete') and next cursor.
+- **Description**: Get a user's energy rental orders from JustLend. Can filter by role: 'renter' (orders where user is renting out), 'receiver' (orders where user receives energy), or 'all'. On Nile, when eventCursor is provided, or when the mainnet backend API fails, uses paginated on-chain RentResource event scanning and explicitly reports completeness ('complete' | 'incomplete'), reachedEnd, isResumedSlice, and next cursor. Resumed eventCursor slices always report total=null and receiverTotal=null (use scannedOrderCount/scannedReceiverOrderCount and merge across slices).
 - **Output schema**: common structured envelope v1.0.0 (`schemaVersion`, `tool`, `result`)
 
 | Param | Type | Required | Default | Description |
@@ -762,7 +762,7 @@ Consume `structuredContent` when available; older clients may continue parsing t
 **Rent Energy**
 - **Side effect**: 🔴 On-chain write · high-risk (Remote Write / Destructive) — signs and broadcasts a TRON transaction moving real assets; the client MUST require human confirmation (HITL) before executing
 - **annotations**: idempotent: false · openWorld: true
-- **Description**: Rent energy from JustLend for a specified receiver address. Automatically calculates TRX needed from verified live on-chain parameters and rates (fails closed if live inputs cannot be verified). For NEW rentals: durationHours is required (minimum 1 hour), minimum energy is 300,000. For RENEWALS (existing active rental to the same receiver): durationHours is OPTIONAL and ADDITIVE — omit or pass 0 to keep the existing order's remaining duration, or pass > 0 to ADD extra hours onto the remaining duration (totalDuration = existingRemaining + durationHours, included in renewal prepayment). Minimum energy for renewal is 50,000. Always preview first with calculate_energy_rental_price (passing receiverAddress and the same durationHours) and confirm added duration, total duration, and prepayment before calling rent_energy. Pre-checks: rental not paused, amount within limits, sufficient TRX balance.
+- **Description**: Rent energy from JustLend for a specified receiver address. Automatically calculates TRX needed from verified live on-chain parameters and rates (fails closed if live inputs cannot be verified). For NEW rentals: durationHours is required (minimum 1 hour), minimum energy is 300,000. For RENEWALS (existing active rental to the same receiver): durationHours is OPTIONAL and ADDITIVE — omit or pass 0 to keep the existing order's remaining duration, or pass > 0 to ADD extra hours onto the remaining duration (totalDuration = existingRemaining + durationHours, included in renewal prepayment). Minimum energy for renewal is 50,000. Always preview first with calculate_energy_rental_price (passing receiverAddress and the same durationHours — use the preview's durationHours or rentEnergyParams, never totalDurationHours) and confirm added duration, total duration, and prepayment before calling rent_energy. Pre-checks: rental not paused, amount within limits, sufficient TRX balance.
 - **Output schema**: common structured envelope v1.0.0 (`schemaVersion`, `tool`, `result`)
 
 | Param | Type | Required | Default | Description |

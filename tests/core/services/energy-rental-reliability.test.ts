@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
-const { mockGetTronWeb, mockGetSigningClient, mockSafeSend, mockCheckResourceSufficiency } = vi.hoisted(() => ({
+const { mockGetTronWeb, mockGetSigningClient, mockSafeSend, mockCheckResourceSufficiency, mockWaitForTransaction } = vi.hoisted(() => ({
   mockGetTronWeb: vi.fn(),
   mockGetSigningClient: vi.fn(),
   mockSafeSend: vi.fn(),
   mockCheckResourceSufficiency: vi.fn(),
+  mockWaitForTransaction: vi.fn(),
 }));
 
 vi.mock("../../../src/core/services/clients.js", () => ({
@@ -23,26 +24,48 @@ vi.mock("../../../src/core/services/lending.js", () => ({
   checkResourceSufficiency: mockCheckResourceSufficiency,
 }));
 
+vi.mock("../../../src/core/services/transactions.js", () => ({
+  waitForTransaction: mockWaitForTransaction,
+}));
+
 import {
+  getEnergyRentalDashboard,
   getEnergyRentalParams,
   getRentalRate,
   getRentInfo,
   getReturnRentalInfo,
   calculateRentalPrice,
   calculateRenewalPrice,
+  resolveExistingRentalRemainingSeconds,
   getUserRentalOrders,
   rentEnergy,
+  returnEnergyRental,
 } from "../../../src/core/services/energy-rental.js";
 
 const padUint = (n: bigint | number) => BigInt(n).toString(16).padStart(64, "0");
+const pad3Words = (a: bigint | number, b: bigint | number = 0, c: bigint | number = 0) =>
+  padUint(a) + padUint(b) + padUint(c);
 
 const RENTER = "TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL";
 const RECEIVER = "TU3kjFuhtEo42tsCBtfYUAZxoqQ4yuSLQ5";
 const OTHER = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
 
-function makeTronWeb(selectorHandler: (selector: string, contractAddr?: string) => string | null | Error) {
+type SelectorResult =
+  | string
+  | null
+  | Error
+  | { rawResponse: any };
+
+function makeTronWeb(
+  selectorHandler: (
+    selector: string,
+    contractAddr?: string,
+    parameters?: Array<{ type: string; value: string | number }>,
+  ) => SelectorResult,
+) {
   return {
     defaultAddress: { base58: RENTER, hex: "418840e6c55b9ada326d211d818c34a994aeced808" },
+    sha3: vi.fn(() => "0xabcdef"),
     address: {
       fromHex: (hex: string) => {
         if (hex.toLowerCase().endsWith("1111")) return RENTER;
@@ -58,17 +81,25 @@ function makeTronWeb(selectorHandler: (selector: string, contractAddr?: string) 
       })),
     },
     transactionBuilder: {
-      triggerSmartContract: vi.fn(async (contractAddr: string, selector: string) => {
-        const res = selectorHandler(selector, contractAddr);
-        if (res instanceof Error) throw res;
-        if (res === null) return { result: { result: true }, constant_result: [] };
-        return { result: { result: true }, constant_result: [res] };
-      }),
+      triggerSmartContract: vi.fn(
+        async (
+          contractAddr: string,
+          selector: string,
+          _options: any,
+          parameters: Array<{ type: string; value: string | number }>,
+        ) => {
+          const res = selectorHandler(selector, contractAddr, parameters);
+          if (res instanceof Error) throw res;
+          if (res && typeof res === "object" && "rawResponse" in res) return res.rawResponse;
+          if (res === null) return { result: { result: true }, constant_result: [] };
+          return { result: { result: true }, constant_result: [res] };
+        },
+      ),
     },
   };
 }
 
-describe("JL-069: energy-rental fail-closed reads & provenance", () => {
+describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-dashboard honesty", () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
@@ -79,71 +110,115 @@ describe("JL-069: energy-rental fail-closed reads & provenance", () => {
     globalThis.fetch = originalFetch;
   });
 
-  it("getEnergyRentalParams throws instead of returning hardcoded defaults when RPC fails", async () => {
+  it("getEnergyRentalDashboard marks unread fields as null/unknown with isFallback=true on Nile and on mainnet API failure", async () => {
+    mockGetTronWeb.mockReturnValue(makeTronWeb(() => null));
+
+    // Nile skips backend API and reads only global network resources
+    const fetchSpy = vi.fn(async () => {
+      throw new Error("should not call backend on Nile");
+    });
+    globalThis.fetch = fetchSpy as any;
+
+    const nileDash = await getEnergyRentalDashboard("nile");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(nileDash.source).toBe("on-chain-resources");
+    expect(nileDash.isFallback).toBe(true);
+    expect(nileDash.isPartial).toBe(true);
+    expect(nileDash.energyStakePerTrx).toBe(30);
+    expect(nileDash.energyLimit).toBe(180_000_000_000);
+    // Unread fields must be null (unknown), never fabricated 1:1 / 0 / 14 defaults
+    expect(nileDash.trxPrice).toBeNull();
+    expect(nileDash.exchangeRate).toBeNull();
+    expect(nileDash.totalApy).toBeNull();
+    expect(nileDash.voteApy).toBeNull();
+    expect(nileDash.totalSupply).toBeNull();
+    expect(nileDash.totalUnfreezable).toBeNull();
+    expect(nileDash.unfreezeDelayDays).toBeNull();
+    expect(nileDash.sTrx1Trx).toBeNull();
+    expect(nileDash.trx1sTrx).toBeNull();
+    expect(nileDash.unknownFields).toContain("exchangeRate");
+    expect(nileDash.unknownFields).toContain("totalSupply");
+
+    // Mainnet fallback when backend API fails behaves identically
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error("dashboard API down");
+    }) as any;
+    const mainnetFallback = await getEnergyRentalDashboard("mainnet");
+    expect(mainnetFallback.source).toBe("on-chain-resources");
+    expect(mainnetFallback.isFallback).toBe(true);
+    expect(mainnetFallback.isPartial).toBe(true);
+    expect(mainnetFallback.exchangeRate).toBeNull();
+    expect(mainnetFallback.totalSupply).toBeNull();
+  });
+
+  it("getEnergyRentalParams throws instead of returning hardcoded defaults when RPC fails or returns result.result=false / REVERT", async () => {
     mockGetTronWeb.mockReturnValue(
       makeTronWeb(() => new Error("RPC node timeout")),
     );
     await expect(getEnergyRentalParams("mainnet")).rejects.toThrow(
       /Failed to read on-chain energy rental parameters/,
     );
-  });
 
-  it("getEnergyRentalParams fails closed when rentPaused cannot be verified", async () => {
+    // result: { result: false } is a truthy JS object and must be rejected
     mockGetTronWeb.mockReturnValue(
-      makeTronWeb((selector) => {
-        if (selector.startsWith("rentPaused")) return null;
-        if (selector === "liquidateThreshold()") return padUint(86400);
-        if (selector === "feeRatio()") return padUint(50_000_000_000_000_000n);
-        if (selector === "minFee()") return padUint(20_000_000);
-        if (selector === "totalDelegatedOfType(uint256)") return padUint(100_000_000_000n);
-        if (selector === "totalFrozenOfType(uint256)") return padUint(500_000_000_000n);
-        if (selector === "maxRentableOfType(uint256)") return padUint(200_000_000_000n);
-        if (selector === "usageChargeRatio()") return padUint(500_000_000_000_000_000n);
-        return null;
-      }),
+      makeTronWeb(() => ({
+        rawResponse: {
+          result: { result: false },
+          constant_result: [padUint(1)],
+        },
+      })),
     );
-    await expect(getEnergyRentalParams("mainnet")).rejects.toThrow(/rentPaused/);
+    await expect(getEnergyRentalParams("mainnet")).rejects.toThrow(
+      /Failed to read on-chain energy rental parameters/,
+    );
+
+    // contractRet !== SUCCESS must be rejected
+    mockGetTronWeb.mockReturnValue(
+      makeTronWeb(() => ({
+        rawResponse: {
+          result: { result: true },
+          transaction: { ret: [{ contractRet: "REVERT" }] },
+          constant_result: [padUint(1)],
+        },
+      })),
+    );
+    await expect(getEnergyRentalParams("mainnet")).rejects.toThrow(
+      /Failed to read on-chain energy rental parameters/,
+    );
   });
 
-  it("getEnergyRentalParams returns on-chain provenance on mainnet and marks nile-protocol-default when usageChargeRatio is absent on Nile", async () => {
-    const baseHandler = (withUsageCharge: boolean) => (selector: string) => {
+  it("getEnergyRentalParams fails closed when rentPaused or usageChargeRatio cannot be verified on mainnet or Nile", async () => {
+    const baseHandler = (opts: { withUsageCharge?: boolean; withRentPaused?: boolean }) => (selector: string) => {
       if (selector === "liquidateThreshold()") return padUint(86400);
-      if (selector === "feeRatio()") return padUint(10_000_000_000_000_000n); // 0.01
-      if (selector === "minFee()") return padUint(20_000_000); // 20 TRX
+      if (selector === "feeRatio()") return padUint(13_500_000_000_000_000n); // 0.0135
+      if (selector === "minFee()") return padUint(10_800_000); // 10.8 TRX
       if (selector === "totalDelegatedOfType(uint256)") return padUint(100_000_000_000n);
       if (selector === "totalFrozenOfType(uint256)") return padUint(500_000_000_000n);
       if (selector === "maxRentableOfType(uint256)") return padUint(200_000_000_000n);
-      if (selector === "rentPaused(uint256)") return padUint(0);
-      if (selector === "usageChargeRatio()") return withUsageCharge ? padUint(500_000_000_000_000_000n) : null;
+      if (selector === "rentPaused(uint256)") return opts.withRentPaused === false ? null : padUint(0);
+      if (selector === "usageChargeRatio()") return opts.withUsageCharge === false ? null : padUint(135_000_000_000_000_000n);
       return null;
     };
 
-    mockGetTronWeb.mockReturnValue(makeTronWeb(baseHandler(true)));
-    const mainnetParams = await getEnergyRentalParams("mainnet");
-    expect(mainnetParams.source).toBe("on-chain");
-    expect(mainnetParams.hasFallbackDefaults).toBe(false);
-    expect(mainnetParams.fieldSources.usageChargeRatio).toBe("on-chain");
+    // Missing rentPaused fails closed
+    mockGetTronWeb.mockReturnValue(makeTronWeb(baseHandler({ withRentPaused: false })));
+    await expect(getEnergyRentalParams("mainnet")).rejects.toThrow(/rentPaused/);
 
-    // Mainnet must fail closed if usageChargeRatio is empty
-    mockGetTronWeb.mockReturnValue(makeTronWeb(baseHandler(false)));
+    // Missing usageChargeRatio fails closed on BOTH mainnet and Nile (no silent 0.5 default)
+    mockGetTronWeb.mockReturnValue(makeTronWeb(baseHandler({ withUsageCharge: false })));
     await expect(getEnergyRentalParams("mainnet")).rejects.toThrow(/usageChargeRatio/);
+    await expect(getEnergyRentalParams("nile")).rejects.toThrow(/usageChargeRatio/);
 
-    // Nile explicitly marks nile-protocol-default when usageChargeRatio() is absent
+    // Complete on-chain responses succeed on both mainnet and Nile with hasFallbackDefaults=false
+    mockGetTronWeb.mockReturnValue(makeTronWeb(baseHandler({})));
     const nileParams = await getEnergyRentalParams("nile");
-    expect(nileParams.hasFallbackDefaults).toBe(true);
-    expect(nileParams.fieldSources.usageChargeRatio).toBe("nile-protocol-default");
+    expect(nileParams.source).toBe("on-chain");
+    expect(nileParams.hasFallbackDefaults).toBe(false);
+    expect(nileParams.usageChargeRatio).toBeCloseTo(0.135, 6);
+    expect(nileParams.fieldSources.usageChargeRatio).toBe("on-chain");
   });
 
-  it("getRentalRate throws instead of returning hardcoded 4e-8 when both rate paths fail", async () => {
-    mockGetTronWeb.mockReturnValue(
-      makeTronWeb(() => new Error("rate RPC unavailable")),
-    );
-    await expect(getRentalRate(10000, "mainnet")).rejects.toThrow(
-      /Failed to read on-chain energy rental rate/,
-    );
-  });
-
-  it("getRentalRate labels market-proxy vs energy-rate-model provenance", async () => {
+  it("getRentalRate requires BOTH _rentalRate and _stableRate on market proxy (no energyRateModel fallback)", async () => {
     mockGetTronWeb.mockReturnValue(
       makeTronWeb((selector) => {
         if (selector === "_rentalRate(uint256,uint256)") return padUint(20_000_000_000n); // 2e-8
@@ -156,31 +231,37 @@ describe("JL-069: energy-rental fail-closed reads & provenance", () => {
     expect(primary.isFallback).toBe(false);
     expect(primary.effectiveRate).toBeCloseTo(3e-8, 12);
 
+    // If _stableRate fails even when energyRateModel would have returned a value, MUST fail closed
     mockGetTronWeb.mockReturnValue(
       makeTronWeb((selector) => {
+        if (selector === "_rentalRate(uint256,uint256)") return padUint(20_000_000_000n);
+        if (selector === "_stableRate(uint256)") return null;
         if (selector === "totalDelegatedOfType(uint256)") return padUint(100_000_000_000n);
         if (selector === "totalFrozenOfType(uint256)") return padUint(500_000_000_000n);
         if (selector === "getRentalRate(uint256,uint256)") return padUint(25_000_000_000n);
         return null;
       }),
     );
-    const modelRate = await getRentalRate(10000, "nile");
-    expect(modelRate.source).toBe("energy-rate-model-on-chain");
-    expect(modelRate.isFallback).toBe(true);
-    expect(modelRate.effectiveRate).toBeCloseTo(2.5e-8, 12);
+    await expect(getRentalRate(10000, "mainnet")).rejects.toThrow(/_stableRate/);
+    await expect(getRentalRate(10000, "nile")).rejects.toThrow(/_stableRate/);
+
+    // If _rentalRate fails, MUST fail closed
+    mockGetTronWeb.mockReturnValue(
+      makeTronWeb((selector) => {
+        if (selector === "_stableRate(uint256)") return padUint(30_000_000_000n);
+        return null;
+      }),
+    );
+    await expect(getRentalRate(10000, "nile")).rejects.toThrow(/_rentalRate/);
   });
 
-  it("getRentInfo throws instead of returning hasActiveRental=false on RPC error or empty payload", async () => {
+  it("getRentInfo requires exact 3-word ABI payloads and throws on RPC errors or malformed responses", async () => {
     mockGetTronWeb.mockReturnValue(makeTronWeb(() => new Error("RPC down")));
     await expect(getRentInfo(RENTER, RECEIVER, "mainnet")).rejects.toThrow(
       /rental status is unknown/,
     );
 
-    mockGetTronWeb.mockReturnValue(makeTronWeb(() => null));
-    await expect(getRentInfo(RENTER, RECEIVER, "mainnet")).rejects.toThrow(
-      /rental status is unknown/,
-    );
-
+    // 1-word truncated payload must be rejected
     mockGetTronWeb.mockReturnValue(
       makeTronWeb((selector) => {
         if (selector === "getRentInfo(address,address,uint256)") return padUint(120_000_000);
@@ -188,8 +269,21 @@ describe("JL-069: energy-rental fail-closed reads & provenance", () => {
         return null;
       }),
     );
+    await expect(getRentInfo(RENTER, RECEIVER, "mainnet")).rejects.toThrow(
+      /rental status is unknown/,
+    );
+
+    // Valid 3-word ABI payloads succeed
+    mockGetTronWeb.mockReturnValue(
+      makeTronWeb((selector) => {
+        if (selector === "getRentInfo(address,address,uint256)") return pad3Words(120_000_000, 1, 0);
+        if (selector === "rentals(address,address,uint256)") return pad3Words(5_000_000_000, 120_000_000, 1);
+        return null;
+      }),
+    );
     const info = await getRentInfo(RENTER, RECEIVER, "mainnet");
     expect(info.hasActiveRental).toBe(true);
+    expect(info.liquidatable).toBe(false);
     expect(info.status).toBe("active");
     expect(info.source).toBe("on-chain");
   });
@@ -238,8 +332,8 @@ describe("JL-069: energy-rental fail-closed reads & provenance", () => {
     }) as any;
     mockGetTronWeb.mockReturnValue(
       makeTronWeb((selector) => {
-        if (selector === "getRentInfo(address,address,uint256)") return padUint(150_000_000);
-        if (selector === "rentals(address,address,uint256)") return padUint(5_000_000_000);
+        if (selector === "getRentInfo(address,address,uint256)") return pad3Words(150_000_000, 1, 0);
+        if (selector === "rentals(address,address,uint256)") return pad3Words(5_000_000_000, 150_000_000, 1);
         return null;
       }),
     );
@@ -253,9 +347,28 @@ describe("JL-069: energy-rental fail-closed reads & provenance", () => {
     expect(res.usageRental).toBeNull();
     expect(res.unknownFields).toContain("estimatedRefundTrx");
   });
+
+  it("returnEnergyRental marks receiptParsed=false and refund breakdown null when receipt parsing fails", async () => {
+    const tronWeb = makeTronWeb((selector) => {
+      if (selector === "getRentInfo(address,address,uint256)") return pad3Words(150_000_000, 1, 0);
+      if (selector === "rentals(address,address,uint256)") return pad3Words(5_000_000_000, 150_000_000, 1);
+      return null;
+    });
+    mockGetTronWeb.mockReturnValue(tronWeb);
+    mockGetSigningClient.mockResolvedValue(tronWeb);
+    mockSafeSend.mockResolvedValue({ txID: "tx_return_123" });
+    mockWaitForTransaction.mockRejectedValue(new Error("receipt timeout"));
+
+    const res = await returnEnergyRental(RECEIVER, "renter", "mainnet");
+    expect(res.txId).toBe("tx_return_123");
+    expect(res.receiptParsed).toBe(false);
+    expect(res.usageRental).toBeNull();
+    expect(res.refundedDeposit).toBeNull();
+    expect(res.preTxSecurityDeposit).toBe(150);
+  });
 });
 
-describe("JL-067: getUserRentalOrders paginated event fallback & completeness", () => {
+describe("JL-067: getUserRentalOrders paginated event fallback, completeness & resumed-slice safety", () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
@@ -269,8 +382,8 @@ describe("JL-067: getUserRentalOrders paginated event fallback & completeness", 
   it("follows TronGrid next-page fingerprint to find active orders beyond the first 200 events", async () => {
     mockGetTronWeb.mockReturnValue(
       makeTronWeb((selector) => {
-        if (selector === "getRentInfo(address,address,uint256)") return padUint(100_000_000);
-        if (selector === "rentals(address,address,uint256)") return padUint(2_000_000_000);
+        if (selector === "getRentInfo(address,address,uint256)") return pad3Words(100_000_000, 1, 0);
+        if (selector === "rentals(address,address,uint256)") return pad3Words(2_000_000_000, 100_000_000, 1);
         return null;
       }),
     );
@@ -291,7 +404,7 @@ describe("JL-067: getUserRentalOrders paginated event fallback & completeness", 
             meta: {
               fingerprint: "page2fp",
               links: {
-                next: "https://api.trongrid.io/v1/contracts/TMarket/events?event_name=RentResource&only_confirmed=true&limit=200&fingerprint=page2fp",
+                next: "https://api.trongrid.io/v1/contracts/TU2MJ5Veik1LRAgjeSzEdvmDYx7mefJZvd/events?event_name=RentResource&only_confirmed=true&limit=200&fingerprint=page2fp",
               },
             },
           }),
@@ -318,32 +431,131 @@ describe("JL-067: getUserRentalOrders paginated event fallback & completeness", 
     expect(res.orders[0].receiver).toBe(RECEIVER);
   });
 
-  it("marks scan incomplete with cursor and total=null when maxPages cap stops before end of events", async () => {
-    mockGetTronWeb.mockReturnValue(makeTronWeb(() => padUint(0)));
+  it("returns backend-api directly on valid empty mainnet response without running a conflicting event scan, and never overwrites incomplete event scans", async () => {
+    mockGetTronWeb.mockReturnValue(makeTronWeb(() => pad3Words(0, 0, 0)));
 
+    // Case 1: valid empty mainnet backend response returns directly without event scan
+    const calls: string[] = [];
+    globalThis.fetch = vi.fn(async (url: any) => {
+      calls.push(String(url));
+      return {
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: { total: 0, receiverTotal: 0, orders: [], receiverOrders: [] },
+        }),
+      };
+    }) as any;
+    const validEmpty = await getUserRentalOrders(RENTER, "all", 0, 10, "mainnet");
+    expect(validEmpty.source).toBe("backend-api");
+    expect(validEmpty.complete).toBe(true);
+    expect(validEmpty.total).toBe(0);
+    expect(calls).toHaveLength(1);
+
+    // Case 2: malformed backend response (missing orders arrays) falls back to event scan and preserves incomplete status (never overwrites with total=0)
     globalThis.fetch = vi.fn(async (url: any) => {
       const u = String(url);
-      if (u.includes("/strx/rent/allOrderList")) throw new Error("backend API down");
+      if (u.includes("/strx/rent/allOrderList")) {
+        return { ok: true, json: async () => ({ code: 0, data: {} }) };
+      }
       return {
         ok: true,
         json: async () => ({
           success: true,
           data: [{ result: { renter: "0xaaaa", receiver: "0xbbbb" } }],
-          meta: { fingerprint: "nextCursorToken" },
+          meta: { fingerprint: "moreEventsFp" },
         }),
       };
     }) as any;
 
-    const res = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet", { maxPages: 1 });
-    expect(res.complete).toBe(false);
-    expect(res.completeness).toBe("incomplete");
-    expect(res.total).toBeNull();
-    expect(res.cursor).toBe("nextCursorToken");
-    expect(res.warning).toMatch(/incomplete/i);
+    const incompleteFallback = await getUserRentalOrders(RENTER, "all", 0, 10, "mainnet", { maxPages: 1 });
+    expect(incompleteFallback.source).toBe("on-chain-event-scan");
+    expect(incompleteFallback.complete).toBe(false);
+    expect(incompleteFallback.completeness).toBe("incomplete");
+    expect(incompleteFallback.total).toBeNull();
+    expect(incompleteFallback.cursor).toBe("moreEventsFp");
+
+    // Case 3: Nile skips backend API altogether and uses paginated event scan directly
+    const nileCalls: string[] = [];
+    globalThis.fetch = vi.fn(async (url: any) => {
+      nileCalls.push(String(url));
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: [],
+          meta: { fingerprint: "nileNextFp" },
+        }),
+      };
+    }) as any;
+    const nileIncomplete = await getUserRentalOrders(RENTER, "all", 0, 10, "nile", { maxPages: 1 });
+    expect(nileCalls.every((u) => !u.includes("allOrderList"))).toBe(true);
+    expect(nileIncomplete.complete).toBe(false);
+    expect(nileIncomplete.total).toBeNull();
+    expect(nileIncomplete.cursor).toBe("nileNextFp");
   });
 
-  it("throws instead of returning total=0 when both backend API and event scan fail", async () => {
-    mockGetTronWeb.mockReturnValue(makeTronWeb(() => padUint(0)));
+  it("never reports a resumed eventCursor final slice count as global total (even when reaching stream end)", async () => {
+    mockGetTronWeb.mockReturnValue(
+      makeTronWeb((selector) => {
+        if (selector === "getRentInfo(address,address,uint256)") return pad3Words(100_000_000, 1, 0);
+        if (selector === "rentals(address,address,uint256)") return pad3Words(2_000_000_000, 100_000_000, 1);
+        return null;
+      }),
+    );
+
+    // Non-empty final resumed slice reaching end of event stream
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: [{ result: { renter: "0x1111", receiver: "0x2222" } }],
+        meta: {},
+      }),
+    })) as any;
+
+    const resumedFinal = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet", {
+      cursor: "fp_last_page",
+    });
+    expect(resumedFinal.source).toBe("on-chain-event-scan");
+    expect(resumedFinal.isResumedSlice).toBe(true);
+    expect(resumedFinal.reachedEnd).toBe(true);
+    expect(resumedFinal.complete).toBe(false);
+    expect(resumedFinal.completeness).toBe("incomplete");
+    expect(resumedFinal.cursor).toBeNull();
+    expect(resumedFinal.total).toBeNull();
+    expect(resumedFinal.receiverTotal).toBeNull();
+    expect(resumedFinal.scannedOrderCount).toBe(1);
+    expect(resumedFinal.orders).toHaveLength(1);
+    expect(resumedFinal.warning).toMatch(/merge with earlier slices/i);
+
+    // Empty final resumed slice reaching end of event stream must ALSO keep total=null, complete=false
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: [],
+        meta: {},
+      }),
+    })) as any;
+
+    const resumedEmptyFinal = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet", {
+      cursor: "fp_tail_empty",
+    });
+    expect(resumedEmptyFinal.isResumedSlice).toBe(true);
+    expect(resumedEmptyFinal.reachedEnd).toBe(true);
+    expect(resumedEmptyFinal.complete).toBe(false);
+    expect(resumedEmptyFinal.total).toBeNull();
+    expect(resumedEmptyFinal.scannedOrderCount).toBe(0);
+  });
+
+  it("rejects cross-origin eventCursor URLs and throws instead of returning total=0 when both backend API and event scan fail", async () => {
+    mockGetTronWeb.mockReturnValue(makeTronWeb(() => pad3Words(0, 0, 0)));
+
+    await expect(
+      getUserRentalOrders(RENTER, "all", 0, 10, "mainnet", { cursor: "https://evil.example/events" }),
+    ).rejects.toThrow(/Invalid eventCursor/);
+
     globalThis.fetch = vi.fn(async () => {
       throw new Error("network unreachable");
     }) as any;
@@ -367,7 +579,7 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     globalThis.fetch = originalFetch;
   });
 
-  it("calculateRenewalPrice adds additionalDurationSeconds onto existingRemainingSeconds and increases prepayment", async () => {
+  it("calculateRenewalPrice exposes additive durationSeconds and combined totalDurationSeconds", async () => {
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
       json: async () => ({
@@ -395,20 +607,62 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     const keepOnly = await calculateRenewalPrice(100000, 10000, 100, 86400, 0, "mainnet");
     const addOneDay = await calculateRenewalPrice(100000, 10000, 100, 86400, 86400, "mainnet");
 
+    expect(keepOnly.durationSeconds).toBe(0);
+    expect(keepOnly.totalDurationSeconds).toBe(86400);
     expect(keepOnly.existingRemainingHours).toBe(24);
     expect(keepOnly.additionalDurationHours).toBe(0);
     expect(keepOnly.totalDurationHours).toBe(24);
 
+    expect(addOneDay.durationSeconds).toBe(86400);
+    expect(addOneDay.totalDurationSeconds).toBe(172800);
     expect(addOneDay.existingRemainingHours).toBe(24);
     expect(addOneDay.additionalDurationHours).toBe(24);
     expect(addOneDay.totalDurationHours).toBe(48);
     expect(addOneDay.renewalPrepayment).toBeGreaterThan(keepOnly.renewalPrepayment);
   });
 
-  it("rentEnergy reports existingRemainingSeconds, additionalDurationSeconds, and totalDurationSeconds on renewal", async () => {
+  it("resolveExistingRentalRemainingSeconds queries _rentalRate(0, 1) on-chain and skips event scan on Nile", async () => {
+    const rentalRateArgs: Array<string | number> = [];
+    mockGetTronWeb.mockReturnValue(
+      makeTronWeb((selector, _addr, params) => {
+        if (selector === "liquidateThreshold()") return padUint(0);
+        if (selector === "feeRatio()") return padUint(13_500_000_000_000_000n);
+        if (selector === "minFee()") return padUint(10_800_000);
+        if (selector === "totalDelegatedOfType(uint256)") return padUint(100_000_000_000n);
+        if (selector === "totalFrozenOfType(uint256)") return padUint(500_000_000_000n);
+        if (selector === "maxRentableOfType(uint256)") return padUint(200_000_000_000n);
+        if (selector === "rentPaused(uint256)") return padUint(0);
+        if (selector === "usageChargeRatio()") return padUint(135_000_000_000_000_000n);
+        if (selector === "_rentalRate(uint256,uint256)") {
+          if (params?.[0]) rentalRateArgs.push(params[0].value);
+          return padUint(1_000_000_000n);
+        }
+        if (selector === "_stableRate(uint256)") return padUint(1_000_000_000n);
+        return null;
+      }),
+    );
+
+    const fetchSpy = vi.fn(async () => {
+      throw new Error("should not call fetch on Nile");
+    });
+    globalThis.fetch = fetchSpy as any;
+
+    const resolved = await resolveExistingRentalRemainingSeconds(
+      RENTER,
+      RECEIVER,
+      { rentBalance: 10000, securityDeposit: 200 },
+      "nile",
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(rentalRateArgs).toEqual(["0"]);
+    expect(resolved.source).toBe("on-chain-estimate");
+    expect(resolved.remainingSeconds).toBeGreaterThan(0);
+  });
+
+  it("rentEnergy reports additive durationSeconds alongside existingRemainingSeconds and totalDurationSeconds on renewal", async () => {
     const tronWeb = makeTronWeb((selector) => {
-      if (selector === "getRentInfo(address,address,uint256)") return padUint(100_000_000);
-      if (selector === "rentals(address,address,uint256)") return padUint(10_000_000_000);
+      if (selector === "getRentInfo(address,address,uint256)") return pad3Words(100_000_000, 1, 0);
+      if (selector === "rentals(address,address,uint256)") return pad3Words(10_000_000_000, 100_000_000, 1);
       if (selector === "liquidateThreshold()") return padUint(86400);
       if (selector === "feeRatio()") return padUint(10_000_000_000_000_000n);
       if (selector === "minFee()") return padUint(20_000_000);
@@ -433,6 +687,7 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
             code: 0,
             data: {
               total: 1,
+              receiverTotal: 0,
               orders: [{ renter: RENTER, receiver: RECEIVER, canRentSeconds: 36000 }], // 10h
               receiverOrders: [],
             },
@@ -452,8 +707,11 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     expect(result.isRenewal).toBe(true);
     expect(result.existingRemainingSeconds).toBe(36000);
     expect(result.additionalDurationSeconds).toBe(7200);
+    expect(result.durationSeconds).toBe(7200);
     expect(result.totalDurationSeconds).toBe(43200);
-    expect(result.durationSeconds).toBe(43200);
     expect(result.txId).toBe("tx_renewal_123");
+
+    // Renewal below minimum 50,000 energy must reject at service layer too
+    await expect(rentEnergy(RECEIVER, 10000, 0, "mainnet")).rejects.toThrow(/50,000/);
   });
 });

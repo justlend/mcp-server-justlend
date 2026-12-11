@@ -317,7 +317,8 @@ vi.mock("../../src/core/services/index.js", () => ({
   calculateRenewalPrice: vi.fn(async (energyAmount, existingTrxAmount, existingSecurityDeposit, existingRemainingSeconds, additionalDurationSeconds) => ({
     energyAmount,
     trxAmount: 3334,
-    durationSeconds: existingRemainingSeconds + additionalDurationSeconds,
+    durationSeconds: additionalDurationSeconds,
+    totalDurationSeconds: existingRemainingSeconds + additionalDurationSeconds,
     rate: 0.0000001,
     fee: 100,
     totalPrepayment: 420,
@@ -1068,7 +1069,7 @@ describe("Energy Rental Tools", () => {
     expect(services.getReturnRentalInfo).toHaveBeenCalled();
   });
 
-  it("calculate_energy_rental_price should preview additive renewal duration and prepayment", async () => {
+  it("calculate_energy_rental_price should preview additive renewal duration safely passable to rent_energy", async () => {
     const result = await callTool("calculate_energy_rental_price", {
       energyAmount: 100000,
       durationHours: 12,
@@ -1076,14 +1077,44 @@ describe("Energy Rental Tools", () => {
     });
     const output = getToolOutput(result);
     expect(output.isRenewal).toBe(true);
+    expect(output.durationHours).toBe(12);
+    expect(output.durationSeconds).toBe(43200);
     expect(output.existingRemainingHours).toBe(24);
     expect(output.additionalDurationHours).toBe(12);
     expect(output.totalDurationHours).toBe(36);
+    expect(output.totalDurationSeconds).toBe(129600);
+    expect(output.rentEnergyParams).toEqual({
+      receiverAddress: "TReceiver123",
+      energyAmount: 100000,
+      durationHours: 12,
+      network: "mainnet",
+    });
     expect(output.renewalPrepayment).toBe(420);
     expect(output.summary).toContain("+12.00h");
     expect(output.summary).toContain("36.00h");
+    expect(output.summary).toContain("durationHours=12");
     expect(services.resolveExistingRentalRemainingSeconds).toHaveBeenCalled();
     expect(services.calculateRenewalPrice).toHaveBeenCalledWith(100000, 10000, 200, 86400, 43200, "mainnet");
+
+    // Renewal with durationHours=0 (keep remaining 24h) must report durationHours=0 so forwarding never doubles remaining duration
+    const keepResult = await callTool("calculate_energy_rental_price", {
+      energyAmount: 100000,
+      durationHours: 0,
+      receiverAddress: "TReceiver123",
+    });
+    const keepOutput = getToolOutput(keepResult);
+    expect(keepOutput.isRenewal).toBe(true);
+    expect(keepOutput.durationHours).toBe(0);
+    expect(keepOutput.totalDurationHours).toBe(24);
+    expect(keepOutput.rentEnergyParams.durationHours).toBe(0);
+
+    // New rental below 300,000 energy must reject during preview too
+    const smallNew = await callTool("calculate_energy_rental_price", {
+      energyAmount: 100000,
+      durationHours: 24,
+    });
+    expect(smallNew.isError).toBe(true);
+    expect(getToolOutput(smallNew).error).toMatch(/300,000/);
   });
 
   it("get_user_energy_rental_orders should forward eventCursor when resuming an event scan", async () => {
