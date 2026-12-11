@@ -1205,8 +1205,12 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(incompleteP1.warning).toMatch(/eventCursor/i);
 
     // Incomplete event scan returning MORE orders than pageSize MUST bound results to pageSize
-    // and emit a `slice-offset:` cursor so remaining orders in the window are delivered before advancing to TronGrid's cursor
+    // and buffer remaining pairs in an opaque `evtcur:v1:` cursor so unrelated new events drifting
+    // TronGrid's descending page-1 window NEVER drop orders on follow-up calls
+    let unrelatedEventInserted = false;
+    let tronGridFetchCount = 0;
     globalThis.fetch = vi.fn(async (url: any) => {
+      tronGridFetchCount += 1;
       const u = String(url);
       if (u.includes("fingerprint=fp_page2")) {
         return {
@@ -1215,6 +1219,20 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
             success: true,
             data: [],
             meta: {},
+          }),
+        };
+      }
+      // After Call 1, simulate another user adding a new event that shifts page 1 and pushes an order out
+      if (unrelatedEventInserted) {
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: [
+              { result: { renter: OTHER_A_HEX, receiver: OTHER_B_HEX } },
+              { result: { renter: RENTER_HEX, receiver: R1_HEX } },
+            ],
+            meta: { fingerprint: "fp_shifted" },
           }),
         };
       }
@@ -1239,18 +1257,87 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(boundedFirst.orders).toHaveLength(2); // strictly bounded to pageSize=2
     expect((boundedFirst as any).truncatedInSlice).toBe(true);
     expect((boundedFirst as any).hasMore).toBe(true);
-    expect(boundedFirst.cursor).toBe("slice-offset:2:");
+    expect(boundedFirst.cursor).toMatch(/^evtcur:v1:/);
+    expect(tronGridFetchCount).toBe(1);
 
+    // Unrelated user inserts a new event at head of descending TronGrid stream before Call 2
+    unrelatedEventInserted = true;
     const boundedSecond = await getUserRentalOrders(RENTER, "renter", 0, 2, "nile", {
       maxPages: 1,
       cursor: boundedFirst.cursor!,
     });
+    // Must NOT re-fetch TronGrid page 1 (zero drift risk) and must still deliver the 3rd order, then advance to fp_page2
+    expect(tronGridFetchCount).toBe(1);
     expect(boundedSecond.orders).toHaveLength(1);
     expect((boundedSecond as any).isResumedSlice).toBe(true);
-    expect(boundedSecond.cursor).toBe("fp_page2"); // now advances to TronGrid's next cursor
+    expect(boundedSecond.cursor).toBe("fp_page2");
     expect(new Set([...boundedFirst.orders, ...boundedSecond.orders].map((o: any) => o.receiver))).toEqual(
       new Set([R1, R2, R3]),
     );
+
+    // Continuation call omitting optional `pageSize` (defaults to 10 after an initial pageSize=1 call)
+    // MUST deliver all remaining orders instead of silently skipping them via page * defaultPageSize
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: [
+          { result: { renter: RENTER_HEX, receiver: R1_HEX } },
+          { result: { renter: RENTER_HEX, receiver: R2_HEX } },
+          { result: { renter: RENTER_HEX, receiver: R3_HEX } },
+        ],
+        meta: {},
+      }),
+    })) as any;
+    const smallFirst = await getUserRentalOrders(RENTER, "renter", 0, 1, "nile");
+    expect(smallFirst.orders).toHaveLength(1);
+    expect(smallFirst.total).toBe(3);
+    expect((smallFirst as any).hasMore).toBe(true);
+    expect(smallFirst.cursor).toMatch(/^evtcur:v1:/);
+
+    // Follow-up call uses default pageSize=10 (caller omitted pageSize!)
+    const defaultSizeFollowUp = await getUserRentalOrders(RENTER, "renter", 0, 10, "nile", {
+      cursor: smallFirst.cursor!,
+    });
+    expect(defaultSizeFollowUp.orders).toHaveLength(2);
+    expect(defaultSizeFollowUp.total).toBe(3);
+    expect((defaultSizeFollowUp as any).hasMore).toBe(false);
+    expect(defaultSizeFollowUp.cursor).toBeNull();
+    expect(new Set([...smallFirst.orders, ...defaultSizeFollowUp.orders].map((o: any) => o.receiver))).toEqual(
+      new Set([R1, R2, R3]),
+    );
+
+    // Tampered / cross-address / cross-network / smuggled-URL evtcur:v1 cursors MUST be rejected
+    await expect(
+      getUserRentalOrders(OTHER, "renter", 0, 10, "nile", { cursor: smallFirst.cursor! }),
+    ).rejects.toThrow(/cursor address does not match/i);
+    await expect(
+      getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet", { cursor: smallFirst.cursor! }),
+    ).rejects.toThrow(/cursor network does not match/i);
+    await expect(
+      getUserRentalOrders(RENTER, "receiver", 0, 10, "nile", { cursor: smallFirst.cursor! }),
+    ).rejects.toThrow(/cursor role filter does not match/i);
+    const smuggledCursor =
+      "evtcur:v1:" +
+      Buffer.from(
+        JSON.stringify({
+          v: 1,
+          addr: RENTER,
+          net: "nile",
+          type: "renter",
+          pr: [[RENTER, R1]],
+          pv: [],
+          next: "https://evil.example/v1/contracts/X/events",
+          done: false,
+          scanOk: false,
+          ue: 0,
+          up: 0,
+        }),
+        "utf8",
+      ).toString("base64url");
+    await expect(
+      getUserRentalOrders(RENTER, "renter", 0, 10, "nile", { cursor: smuggledCursor }),
+    ).rejects.toThrow(/Invalid eventCursor/i);
 
     // Mid-pagination source switch on mainnet: if backend API succeeded on page 0 and FAILS on page 1,
     // MUST throw instead of silently switching to event scan (different sort order would duplicate/omit orders)
@@ -1295,14 +1382,14 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
       /refusing to switch to on-chain event scan mid-pagination/i,
     );
 
-    // Conversely, if mainnet backend is already down on page 0, the event scan emits a pinned `scan-page:1` cursor
+    // Conversely, if mainnet backend is already down on page 0, the event scan emits a pinned `evtcur:v1:` cursor
     // so page 1 stays pinned to `on-chain-event-scan` even if backend recovers mid-pagination (zero duplicates/omissions)
     let backendRecovered = false;
     globalThis.fetch = vi.fn(async (url: any) => {
       const u = String(url);
       if (u.includes("/strx/rent/allOrderList")) {
         if (!backendRecovered) throw new Error("backend API down on page 0");
-        throw new Error("should NOT switch back to backend-api when scan-page cursor is passed");
+        throw new Error("should NOT switch back to backend-api when continuation cursor is passed");
       }
       return {
         ok: true,
@@ -1321,10 +1408,10 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(fallbackP0.source).toBe("on-chain-event-scan");
     expect(fallbackP0.orders).toHaveLength(1);
     expect((fallbackP0 as any).hasMore).toBe(true);
-    expect(fallbackP0.cursor).toBe("scan-page:1");
+    expect(fallbackP0.cursor).toMatch(/^evtcur:v1:/);
 
     backendRecovered = true;
-    const fallbackP1 = await getUserRentalOrders(RENTER, "renter", 1, 1, "mainnet", {
+    const fallbackP1 = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet", {
       cursor: fallbackP0.cursor!,
     });
     expect(fallbackP1.source).toBe("on-chain-event-scan");

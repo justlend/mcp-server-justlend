@@ -1175,6 +1175,157 @@ export async function getOrdersFromContractEvents(
  *    never treat a resumed slice's length as a global total, never let an empty API override an incomplete scan,
  *    and throw when order state cannot be determined.
  */
+const CONTINUATION_CURSOR_PREFIX = "evtcur:v1:";
+const MAX_CONTINUATION_CURSOR_LEN = 131_072;
+
+interface EventContinuationCursorPayload {
+  v: 1;
+  addr: string;
+  net: "mainnet" | "nile";
+  type: "renter" | "receiver" | "all";
+  pr: Array<[string, string]>;
+  pv: Array<[string, string]>;
+  next: string | null;
+  done: boolean;
+  scanOk: boolean;
+  ue: number;
+  up: number;
+  totR?: number;
+  totV?: number;
+}
+
+function encodeContinuationCursor(payload: EventContinuationCursorPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  return `${CONTINUATION_CURSOR_PREFIX}${encoded}`;
+}
+
+function decodeContinuationCursor(
+  rawCursor: string,
+  expectedAddress: string,
+  expectedNetwork: "mainnet" | "nile",
+  expectedType: "renter" | "receiver" | "all",
+  baseEventUrl: string,
+  allowedOrigin: string,
+  allowedPathname: string,
+): EventContinuationCursorPayload {
+  if (rawCursor.length > MAX_CONTINUATION_CURSOR_LEN) {
+    throw new Error("Invalid eventCursor: continuation cursor exceeds maximum length");
+  }
+  const encoded = rawCursor.slice(CONTINUATION_CURSOR_PREFIX.length);
+  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    throw new Error("Invalid eventCursor: malformed continuation cursor encoding");
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+  } catch {
+    throw new Error("Invalid eventCursor: failed to decode continuation cursor JSON");
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.v !== 1) {
+    throw new Error("Invalid eventCursor: unsupported continuation cursor version");
+  }
+  if (parsed.addr !== expectedAddress) {
+    throw new Error("Invalid eventCursor: cursor address does not match queried address");
+  }
+  if (parsed.net !== expectedNetwork) {
+    throw new Error("Invalid eventCursor: cursor network does not match queried network");
+  }
+  if (parsed.type !== expectedType) {
+    throw new Error("Invalid eventCursor: cursor role filter does not match queried type");
+  }
+  if (
+    !Array.isArray(parsed.pr) ||
+    !Array.isArray(parsed.pv) ||
+    typeof parsed.done !== "boolean" ||
+    typeof parsed.scanOk !== "boolean"
+  ) {
+    throw new Error("Invalid eventCursor: malformed continuation cursor structure");
+  }
+
+  const ue = parseNonNegativeInteger(parsed.ue);
+  const up = parseNonNegativeInteger(parsed.up);
+  if (ue === null || up === null) {
+    throw new Error("Invalid eventCursor: malformed unverified counts");
+  }
+
+  const validatePairs = (pairs: unknown[], role: "renter" | "receiver"): Array<[string, string]> => {
+    const out: Array<[string, string]> = [];
+    for (const entry of pairs) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== "string" ||
+        typeof entry[1] !== "string" ||
+        !TRON_ADDRESS_RE.test(entry[0]) ||
+        !TRON_ADDRESS_RE.test(entry[1])
+      ) {
+        throw new Error("Invalid eventCursor: malformed pending order pair");
+      }
+      if (role === "renter" && entry[0] !== expectedAddress) {
+        throw new Error("Invalid eventCursor: pending renter pair does not belong to queried address");
+      }
+      if (role === "receiver" && entry[1] !== expectedAddress) {
+        throw new Error("Invalid eventCursor: pending receiver pair does not belong to queried address");
+      }
+      out.push([entry[0], entry[1]]);
+    }
+    return out;
+  };
+
+  const pr = validatePairs(parsed.pr, "renter");
+  const pv = validatePairs(parsed.pv, "receiver");
+  if (expectedType === "renter" && pv.length > 0) {
+    throw new Error("Invalid eventCursor: unexpected receiver pairs for type='renter'");
+  }
+  if (expectedType === "receiver" && pr.length > 0) {
+    throw new Error("Invalid eventCursor: unexpected renter pairs for type='receiver'");
+  }
+  if (pr.length === 0 && pv.length === 0) {
+    throw new Error("Invalid eventCursor: continuation cursor has no pending items");
+  }
+
+  let next: string | null = null;
+  if (parsed.next !== null) {
+    if (typeof parsed.next !== "string" || !parsed.next.trim()) {
+      throw new Error("Invalid eventCursor: malformed next cursor inside continuation payload");
+    }
+    const trimmedNext = parsed.next.trim();
+    // Validate nested TronGrid cursor immediately so cross-origin/tampered URLs cannot be smuggled inside evtcur:v1
+    resolveStartEventUrl(trimmedNext, baseEventUrl, allowedOrigin, allowedPathname);
+    next = trimmedNext;
+  }
+
+  let totR: number | undefined;
+  let totV: number | undefined;
+  if (parsed.scanOk) {
+    const parsedTotR = parseNonNegativeInteger(parsed.totR);
+    const parsedTotV = parseNonNegativeInteger(parsed.totV);
+    if (parsedTotR === null || parsedTotV === null || parsedTotR < pr.length || parsedTotV < pv.length) {
+      throw new Error("Invalid eventCursor: malformed totals in complete continuation cursor");
+    }
+    totR = parsedTotR;
+    totV = parsedTotV;
+  }
+
+  return {
+    v: 1,
+    addr: expectedAddress,
+    net: expectedNetwork,
+    type: expectedType,
+    pr,
+    pv,
+    next,
+    done: parsed.done,
+    scanOk: parsed.scanOk,
+    ue,
+    up,
+    ...(totR !== undefined ? { totR } : {}),
+    ...(totV !== undefined ? { totV } : {}),
+  };
+}
+
 export async function getUserRentalOrders(
   address: string,
   type: "renter" | "receiver" | "all" = "all",
@@ -1193,40 +1344,157 @@ export async function getUserRentalOrders(
 
   let apiError: string | undefined;
   const normalizedCursor = typeof options.cursor === "string" ? options.cursor.trim() : "";
+  const canonicalNetwork: "mainnet" | "nile" = isNileNetwork(network) ? "nile" : "mainnet";
 
-  // Parse internal pagination cursors used to keep multi-page event-scan queries pinned to
-  // `on-chain-event-scan` and bounded by `pageSize` without switching sources or dropping orders:
-  // - `scan-page:<N>` -> offset page N of a complete event scan
-  // - `slice-offset:<offset>:<underlyingCursor>` -> sub-page slice within an incomplete event scan
-  let scanPageFromCursor: number | null = null;
-  let sliceOffsetFromCursor = 0;
-  let effectiveEventCursor: string | undefined = normalizedCursor || undefined;
+  // Serve buffered continuation cursors (`evtcur:v1:...`) directly by verifying the next `pageSize`
+  // pending pairs on-chain — without re-querying a drifting descending TronGrid window and without
+  // depending on callers passing the exact same `pageSize` on follow-up requests.
+  if (normalizedCursor.startsWith(CONTINUATION_CURSOR_PREFIX)) {
+    const addrs = getJustLendAddresses(network);
+    const networkConfig = getNetworkConfig(network);
+    const allowedPathname = `/v1/contracts/${addrs.strx.market}/events`;
+    const baseEventUrl =
+      `${networkConfig.fullNode}${allowedPathname}` +
+      `?event_name=RentResource&only_confirmed=true&limit=200`;
+    const allowedOrigin = new URL(networkConfig.fullNode).origin;
 
-  if (normalizedCursor.startsWith("scan-page:")) {
-    const match = /^scan-page:(\d+)$/.exec(normalizedCursor);
-    if (!match) {
-      throw new Error("Invalid eventCursor: malformed scan-page cursor");
+    const decoded = decodeContinuationCursor(
+      normalizedCursor,
+      address,
+      canonicalNetwork,
+      type,
+      baseEventUrl,
+      allowedOrigin,
+      allowedPathname,
+    );
+
+    const batchRenterPairs = decoded.pr.slice(0, pageSize);
+    const remainingRenterPairs = decoded.pr.slice(pageSize);
+    const batchReceiverPairs = decoded.pv.slice(0, pageSize);
+    const remainingReceiverPairs = decoded.pv.slice(pageSize);
+
+    // Deduplicate on-chain getRentInfo calls when a self-rental appears in both batches
+    const uniqueBatchPairs = new Map<string, [string, string]>();
+    for (const pair of [...batchRenterPairs, ...batchReceiverPairs]) {
+      uniqueBatchPairs.set(`${pair[0]}-${pair[1]}`, pair);
     }
-    const parsedPage = Number(match[1]);
-    if (!Number.isSafeInteger(parsedPage) || parsedPage < 0) {
-      throw new Error("Invalid eventCursor: scan-page index must be a non-negative integer");
+
+    const verifiedOrdersByKey = new Map<string, any>();
+    const unverifiedPairAddresses: Array<{ renter: string; receiver: string }> = [];
+
+    await Promise.all(
+      Array.from(uniqueBatchPairs.entries()).map(async ([key, [renter, receiver]]) => {
+        try {
+          const info = await getRentInfo(renter, receiver, network);
+          if (info.hasActiveRental) {
+            verifiedOrdersByKey.set(key, {
+              renter,
+              receiver,
+              rentBalance: info.rentBalance,
+              securityDeposit: info.securityDeposit,
+              hasActiveRental: true,
+              source: "on-chain-event-scan",
+            });
+          }
+        } catch (error: any) {
+          unverifiedPairAddresses.push({ renter, receiver });
+          logEnergyRentalFallback(
+            `Failed to verify continuation rental pair ${renter} -> ${receiver}: ${error?.message || String(error)}`,
+          );
+        }
+      }),
+    );
+
+    const verifiedRenterOrders = batchRenterPairs
+      .map(([r, v]) => verifiedOrdersByKey.get(`${r}-${v}`))
+      .filter(Boolean);
+    const verifiedReceiverOrders = batchReceiverPairs
+      .map(([r, v]) => verifiedOrdersByKey.get(`${r}-${v}`))
+      .filter(Boolean);
+
+    const hasRemainingBuffered = remainingRenterPairs.length > 0 || remainingReceiverPairs.length > 0;
+    const totalUnverifiedPairs = decoded.up + unverifiedPairAddresses.length;
+    const allBatchStillActive =
+      unverifiedPairAddresses.length === 0 &&
+      verifiedRenterOrders.length === batchRenterPairs.length &&
+      verifiedReceiverOrders.length === batchReceiverPairs.length;
+
+    const nextCursor = hasRemainingBuffered
+      ? encodeContinuationCursor({
+          v: 1,
+          addr: decoded.addr,
+          net: decoded.net,
+          type: decoded.type,
+          pr: remainingRenterPairs,
+          pv: remainingReceiverPairs,
+          next: decoded.next,
+          done: decoded.done,
+          scanOk: decoded.scanOk && allBatchStillActive,
+          ue: decoded.ue,
+          up: totalUnverifiedPairs,
+          ...(decoded.scanOk && allBatchStillActive && decoded.totR !== undefined && decoded.totV !== undefined
+            ? { totR: decoded.totR, totV: decoded.totV }
+            : {}),
+        })
+      : decoded.next;
+
+    const reachedEnd = !hasRemainingBuffered && decoded.done && decoded.next === null && decoded.ue === 0 && totalUnverifiedPairs === 0;
+    const keepCompleteTotals = decoded.scanOk && allBatchStillActive && decoded.totR !== undefined && decoded.totV !== undefined;
+
+    if (keepCompleteTotals) {
+      return {
+        total: decoded.totR!,
+        receiverTotal: decoded.totV!,
+        orders: verifiedRenterOrders,
+        receiverOrders: verifiedReceiverOrders,
+        source: "on-chain-event-scan" as const,
+        complete: false,
+        completeness: "incomplete" as DataCompleteness,
+        eventScanComplete: true,
+        hasMore: Boolean(nextCursor),
+        page,
+        pageSize,
+        isResumedSlice: true,
+        reachedEnd,
+        cursor: nextCursor,
+        pagesScanned: 0,
+        unverifiedEvents: 0,
+        unverifiedPairs: 0,
+      };
     }
-    if (page !== 0 && page !== parsedPage) {
-      throw new Error(`Conflicting page (${page}) and eventCursor (${normalizedCursor})`);
-    }
-    scanPageFromCursor = parsedPage;
-    effectiveEventCursor = undefined;
-  } else if (normalizedCursor.startsWith("slice-offset:")) {
-    const match = /^slice-offset:([1-9]\d*):(.*)$/.exec(normalizedCursor);
-    if (!match) {
-      throw new Error("Invalid eventCursor: malformed slice-offset cursor");
-    }
-    const parsedOffset = Number(match[1]);
-    if (!Number.isSafeInteger(parsedOffset) || parsedOffset <= 0) {
-      throw new Error("Invalid eventCursor: slice-offset must be a positive integer");
-    }
-    sliceOffsetFromCursor = parsedOffset;
-    effectiveEventCursor = match[2].trim() || undefined;
+
+    const continuationWarning = hasRemainingBuffered
+      ? `Continuation page bounded to pageSize (${pageSize}); pass cursor to fetch remaining buffered orders before advancing to later events.`
+      : nextCursor
+        ? "Buffered orders from the previous event window have been delivered; pass cursor to continue scanning earlier TronGrid events (total/receiverTotal are null)."
+        : reachedEnd
+          ? "Resumed from eventCursor and reached the end of the event stream. Results cover only this continuation slice (total/receiverTotal are null); merge with earlier slices to determine global totals."
+          : "Resumed from eventCursor; some orders closed or could not be verified on-chain (total/receiverTotal are null). Merge with earlier slices or query get_energy_rent_info directly.";
+
+    return {
+      total: null,
+      receiverTotal: null,
+      scannedOrderCount: verifiedRenterOrders.length,
+      scannedReceiverOrderCount: verifiedReceiverOrders.length,
+      orders: verifiedRenterOrders,
+      receiverOrders: verifiedReceiverOrders,
+      source: "on-chain-event-scan" as const,
+      complete: false,
+      completeness: "incomplete" as DataCompleteness,
+      eventScanComplete: false,
+      hasMore: Boolean(nextCursor),
+      ...(hasRemainingBuffered ? { truncatedInSlice: true } : {}),
+      page,
+      pageSize,
+      isResumedSlice: true,
+      reachedEnd,
+      cursor: nextCursor,
+      pagesScanned: 0,
+      unverifiedEvents: decoded.ue,
+      unverifiedPairs: totalUnverifiedPairs,
+      ...(unverifiedPairAddresses.length > 0 ? { unverifiedPairAddresses } : {}),
+      warning: continuationWarning,
+    };
   }
 
   if (!normalizedCursor && !isNileNetwork(network)) {
@@ -1476,7 +1744,7 @@ export async function getUserRentalOrders(
   // Fallback / Nile / Resumed cursor: paginated scan of contract events to discover active orders
   const eventOrders = await getOrdersFromContractEvents(address, network, {
     ...options,
-    cursor: effectiveEventCursor,
+    cursor: normalizedCursor || undefined,
   });
 
   if (eventOrders.completeness === "unknown") {
@@ -1497,23 +1765,48 @@ export async function getUserRentalOrders(
   const filteredReceiverOrders =
     type === "renter" ? [] : [...eventOrders.receiverOrders].sort(compareOrderPairs);
 
-  if (eventOrders.complete && sliceOffsetFromCursor === 0) {
-    const effectivePage = scanPageFromCursor ?? page;
-    const start = effectivePage * pageSize;
+  if (eventOrders.complete) {
+    const start = page * pageSize;
     const end = start + pageSize;
     const pagedRenterOrders = filteredRenterOrders.slice(start, end);
     const pagedReceiverOrders = filteredReceiverOrders.slice(start, end);
+    const remainingRenterPairs: Array<[string, string]> = filteredRenterOrders
+      .slice(end)
+      .map((o: any) => [o.renter, o.receiver]);
+    const remainingReceiverPairs: Array<[string, string]> = filteredReceiverOrders
+      .slice(end)
+      .map((o: any) => [o.renter, o.receiver]);
     const total = filteredRenterOrders.length;
     const receiverTotal = filteredReceiverOrders.length;
-    const hasMoreRenter = end < total;
-    const hasMoreReceiver = end < receiverTotal;
+    const hasMoreRenter = remainingRenterPairs.length > 0;
+    const hasMoreReceiver = remainingReceiverPairs.length > 0;
     const hasMore =
       type === "renter"
         ? hasMoreRenter
         : type === "receiver"
           ? hasMoreReceiver
           : hasMoreRenter || hasMoreReceiver;
-    const isCompleteSinglePage = effectivePage === 0 && !hasMore;
+    const isCompleteSinglePage = page === 0 && !hasMore;
+
+    // Emit an opaque `evtcur:v1:` continuation cursor containing the remaining pairs so follow-up calls
+    // stay pinned to `on-chain-event-scan` and never skip orders even if optional `pageSize` changes/defaults.
+    const nextCursor = hasMore
+      ? encodeContinuationCursor({
+          v: 1,
+          addr: address,
+          net: canonicalNetwork,
+          type,
+          pr: remainingRenterPairs,
+          pv: remainingReceiverPairs,
+          next: null,
+          done: true,
+          scanOk: true,
+          ue: 0,
+          up: 0,
+          totR: total,
+          totV: receiverTotal,
+        })
+      : null;
 
     return {
       total,
@@ -1525,13 +1818,11 @@ export async function getUserRentalOrders(
       completeness: (isCompleteSinglePage ? "complete" : "incomplete") as DataCompleteness,
       eventScanComplete: true,
       hasMore,
-      page: effectivePage,
+      page,
       pageSize,
       isResumedSlice: false,
       reachedEnd: true,
-      // Emit a pinned `scan-page:<N>` cursor when more pages remain so mainnet callers can fetch
-      // subsequent pages directly from `on-chain-event-scan` without switching back to `backend-api`.
-      cursor: hasMore ? `scan-page:${effectivePage + 1}` : null,
+      cursor: nextCursor,
       pagesScanned: eventOrders.pagesScanned,
       unverifiedEvents: 0,
       unverifiedPairs: 0,
@@ -1540,8 +1831,7 @@ export async function getUserRentalOrders(
 
   // An incomplete event scan without a continuation cursor cannot be deterministically sliced by offset `page > 0`;
   // never repeat page 0's partial results on subsequent offset pages.
-  const effectiveIncompletePage = scanPageFromCursor ?? page;
-  if (sliceOffsetFromCursor === 0 && !effectiveEventCursor && effectiveIncompletePage > 0) {
+  if (!normalizedCursor && page > 0) {
     return {
       total: null,
       receiverTotal: null,
@@ -1554,7 +1844,7 @@ export async function getUserRentalOrders(
       completeness: "incomplete" as DataCompleteness,
       eventScanComplete: false,
       hasMore: Boolean(eventOrders.cursor),
-      page: effectiveIncompletePage,
+      page,
       pageSize,
       isResumedSlice: false,
       reachedEnd: eventOrders.reachedEnd,
@@ -1565,30 +1855,45 @@ export async function getUserRentalOrders(
       ...(eventOrders.unverifiedPairAddresses ? { unverifiedPairAddresses: eventOrders.unverifiedPairAddresses } : {}),
       ...(eventOrders.error ? { scanError: eventOrders.error } : {}),
       warning:
-        `On-chain event scan did not complete, so offset pagination (page=${effectiveIncompletePage}) cannot be applied without duplicating page 0 results. ` +
+        `On-chain event scan did not complete, so offset pagination (page=${page}) cannot be applied without duplicating page 0 results. ` +
         `Restart from page=0 and paginate with eventCursor, or query get_energy_rent_info directly for known counterparties.`,
     };
   }
 
   // Bound returned arrays strictly to `pageSize` even on incomplete/resumed event scans.
-  // When the scanned window contains more items than fit in `pageSize`, emit a `slice-offset:` cursor
-  // so subsequent calls retrieve the remaining items in this window before advancing to TronGrid's next cursor.
-  const sliceStart = sliceOffsetFromCursor;
-  const sliceEnd = sliceStart + pageSize;
-  const pagedRenterSlice = filteredRenterOrders.slice(sliceStart, sliceEnd);
-  const pagedReceiverSlice = filteredReceiverOrders.slice(sliceStart, sliceEnd);
-  const hasMoreInSlice =
-    (type !== "receiver" && sliceEnd < filteredRenterOrders.length) ||
-    (type !== "renter" && sliceEnd < filteredReceiverOrders.length);
+  // When the scanned window contains more items than fit in `pageSize`, buffer the remaining discovered
+  // pairs into an opaque `evtcur:v1:` continuation cursor (together with TronGrid's next cursor) so
+  // follow-up calls NEVER re-scan a drifting descending TronGrid window and NEVER lose orders when other
+  // users emit new RentResource events.
+  const pagedRenterSlice = filteredRenterOrders.slice(0, pageSize);
+  const pagedReceiverSlice = filteredReceiverOrders.slice(0, pageSize);
+  const remainingRenterPairs: Array<[string, string]> = filteredRenterOrders
+    .slice(pageSize)
+    .map((o: any) => [o.renter, o.receiver]);
+  const remainingReceiverPairs: Array<[string, string]> = filteredReceiverOrders
+    .slice(pageSize)
+    .map((o: any) => [o.renter, o.receiver]);
+  const hasMoreInSlice = remainingRenterPairs.length > 0 || remainingReceiverPairs.length > 0;
   const nextSliceCursor = hasMoreInSlice
-    ? `slice-offset:${sliceEnd}:${effectiveEventCursor ?? ""}`
+    ? encodeContinuationCursor({
+        v: 1,
+        addr: address,
+        net: canonicalNetwork,
+        type,
+        pr: remainingRenterPairs,
+        pv: remainingReceiverPairs,
+        next: eventOrders.cursor,
+        done: eventOrders.reachedEnd,
+        scanOk: false,
+        ue: eventOrders.unverifiedEvents,
+        up: eventOrders.unverifiedPairs,
+      })
     : eventOrders.cursor;
-  const isResumedSlice = eventOrders.resumedFromCursor || sliceOffsetFromCursor > 0;
   const reachedEnd = !hasMoreInSlice && eventOrders.reachedEnd;
 
   const warning = hasMoreInSlice
-    ? `On-chain event scan window returned more active orders than pageSize (${pageSize}); results were bounded to pageSize. Pass cursor (${nextSliceCursor}) to fetch remaining orders from this window before advancing to later events.`
-    : isResumedSlice
+    ? `On-chain event scan window returned more active orders than pageSize (${pageSize}); results were bounded to pageSize. Pass cursor as eventCursor to fetch remaining buffered orders from this window before advancing to later TronGrid events.`
+    : eventOrders.resumedFromCursor
       ? reachedEnd
         ? "Resumed from eventCursor and reached the end of the event stream. Results cover only the slice starting at eventCursor (total/receiverTotal are null); merge with earlier slices to determine global totals."
         : nextSliceCursor
@@ -1610,12 +1915,12 @@ export async function getUserRentalOrders(
     source: "on-chain-event-scan" as const,
     complete: false,
     completeness: "incomplete" as DataCompleteness,
-    eventScanComplete: eventOrders.complete,
+    eventScanComplete: false,
     hasMore: Boolean(nextSliceCursor),
     ...(hasMoreInSlice ? { truncatedInSlice: true } : {}),
     page,
     pageSize,
-    isResumedSlice,
+    isResumedSlice: eventOrders.resumedFromCursor,
     reachedEnd,
     cursor: nextSliceCursor,
     pagesScanned: eventOrders.pagesScanned,

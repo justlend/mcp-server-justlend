@@ -434,15 +434,15 @@ export function registerEnergyTools(server: McpServer) {
       description:
         "Get a user's energy rental orders from JustLend. Can filter by role: " +
         "'renter' (orders where user is renting out), 'receiver' (orders where user receives energy), or 'all'. " +
-        "On Nile, when eventCursor is provided, or when the mainnet backend API fails, uses paginated on-chain RentResource event scanning and explicitly reports completeness ('complete' | 'incomplete'), reachedEnd, isResumedSlice, and next cursor. " +
-        "Resumed eventCursor slices always report total=null and receiverTotal=null (use scannedOrderCount/scannedReceiverOrderCount and merge across slices).",
+        "On Nile, when eventCursor is provided, or when the mainnet backend API fails on page 0, uses paginated on-chain RentResource event scanning and explicitly reports completeness ('complete' | 'incomplete'), hasMore, reachedEnd, isResumedSlice, and the next opaque continuation cursor. " +
+        "Incomplete or resumed event-stream slices report total=null and receiverTotal=null (use scannedOrderCount/scannedReceiverOrderCount and pass cursor as eventCursor to continue without switching data sources or losing orders across pageSize changes).",
       inputSchema: {
         address: tronAddress("Address to query. Default: configured wallet").optional(),
         type: z.enum(["renter", "receiver", "all"]).optional().describe("Filter by role. Default: all"),
         page: z.number().int().min(0).optional().describe("Page number (0-indexed). Default: 0"),
         pageSize: z.number().int().positive().optional().describe("Results per page. Default: 10"),
         network: z.string().optional().describe("Network. Default: mainnet"),
-        eventCursor: z.string().optional().describe("Optional TronGrid event fingerprint cursor to resume an incomplete on-chain event fallback scan"),
+        eventCursor: z.string().optional().describe("Optional opaque continuation cursor from a prior response's cursor field (a TronGrid event fingerprint/next-link or a server-issued evtcur:v1 continuation cursor) to paginate an on-chain event scan"),
       },
       annotations: { title: "User Energy Rental Orders", readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
