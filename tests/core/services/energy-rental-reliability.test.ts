@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { TronWeb } from "tronweb";
 
 const { mockGetTronWeb, mockGetSigningClient, mockSafeSend, mockCheckResourceSufficiency, mockWaitForTransaction } = vi.hoisted(() => ({
   mockGetTronWeb: vi.fn(),
@@ -445,6 +446,87 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     expect(res.requestedReturnTrxAmount).toBe(5000);
     expect(res.preTxSecurityDeposit).toBe(150);
   });
+
+  it("returnEnergyRental requires complete ReturnResource log identity (market address + 3 topics with ABI-padded renter/receiver) before confirming returnedTrxAmount", async () => {
+    const returnTopic = TronWeb.sha3(
+      "ReturnResource(address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256)",
+    ).replace(/^0x/i, "").toLowerCase();
+    const marketHex = TronWeb.address.toHex("TU2MJ5Veik1LRAgjeSzEdvmDYx7mefJZvd").replace(/^41/i, "").toLowerCase();
+    const otherContractHex = TronWeb.address.toHex(OTHER).replace(/^41/i, "").toLowerCase();
+    const renterHex = TronWeb.address.toHex(RENTER).replace(/^41/i, "").toLowerCase();
+    const receiverHex = TronWeb.address.toHex(RECEIVER).replace(/^41/i, "").toLowerCase();
+    const otherAddrHex = TronWeb.address.toHex(OTHER).replace(/^41/i, "").toLowerCase();
+    const padTopicAddr = (hex40: string) => "0".repeat(24) + hex40;
+
+    // 7 uint256 words: subedAmount=5000 TRX, resourceType=1, usageRental=12 TRX, subedSecurityDeposit=138 TRX, amount=0, securityDeposit=0, rentIndex=1
+    const validReturnData =
+      padUint(5_000_000_000) +
+      padUint(1) +
+      padUint(12_000_000) +
+      padUint(138_000_000) +
+      padUint(0) +
+      padUint(0) +
+      padUint(1);
+
+    const tronWeb = {
+      ...makeTronWeb((selector) => {
+        if (selector === "getRentInfo(address,address,uint256)") return pad3Words(150_000_000, 1, 0);
+        if (selector === "rentals(address,address,uint256)") return pad3Words(5_000_000_000, 150_000_000, 1);
+        return null;
+      }),
+      sha3: vi.fn((sig: string) => TronWeb.sha3(sig)),
+    };
+    mockGetTronWeb.mockReturnValue(tronWeb);
+    mockGetSigningClient.mockResolvedValue(tronWeb);
+    mockSafeSend.mockResolvedValue({ txID: "tx_return_identity" });
+
+    // 1. Missing log.address MUST NOT confirm returnedTrxAmount
+    // 2. Missing indexed renter/receiver topics (topics.length < 3) MUST NOT confirm returnedTrxAmount
+    // 3. Malformed non-zero-padded topic1 MUST NOT confirm returnedTrxAmount
+    // 4. Wrong emitting contract address MUST NOT confirm returnedTrxAmount
+    // 5. Wrong renter/receiver pair in topics MUST NOT confirm returnedTrxAmount
+    const badLogs = [
+      { topics: [returnTopic, padTopicAddr(renterHex), padTopicAddr(receiverHex)], data: validReturnData },
+      { address: marketHex, topics: [returnTopic], data: validReturnData },
+      { address: marketHex, topics: [returnTopic, padTopicAddr(renterHex)], data: validReturnData },
+      { address: marketHex, topics: [returnTopic, "1".repeat(24) + renterHex, padTopicAddr(receiverHex)], data: validReturnData },
+      { address: otherContractHex, topics: [returnTopic, padTopicAddr(renterHex), padTopicAddr(receiverHex)], data: validReturnData },
+      { address: marketHex, topics: [returnTopic, padTopicAddr(otherAddrHex), padTopicAddr(receiverHex)], data: validReturnData },
+    ];
+
+    for (const badLog of badLogs) {
+      mockWaitForTransaction.mockResolvedValue({
+        id: "tx_return_identity",
+        receipt: { result: "SUCCESS" },
+        log: [badLog],
+      });
+      const unverified = await returnEnergyRental(RECEIVER, "renter", "mainnet");
+      expect(unverified.receiptParsed).toBe(false);
+      expect(unverified.confirmationStatus).toBe("confirmed-no-event-log");
+      expect(unverified.returnedTrxAmount).toBeNull();
+      expect(unverified.usageRental).toBeNull();
+      expect(unverified.refundedDeposit).toBeNull();
+    }
+
+    // 6. Full valid identity (market address + 3 valid ABI-padded topics + 7-word data with resourceType=1) confirms amounts
+    mockWaitForTransaction.mockResolvedValue({
+      id: "tx_return_identity",
+      receipt: { result: "SUCCESS" },
+      log: [
+        {
+          address: marketHex,
+          topics: [returnTopic, padTopicAddr(renterHex), padTopicAddr(receiverHex)],
+          data: validReturnData,
+        },
+      ],
+    });
+    const verified = await returnEnergyRental(RECEIVER, "renter", "mainnet");
+    expect(verified.receiptParsed).toBe(true);
+    expect(verified.confirmationStatus).toBe("confirmed");
+    expect(verified.returnedTrxAmount).toBe(5000);
+    expect(verified.usageRental).toBe(12);
+    expect(verified.refundedDeposit).toBe(138);
+  });
 });
 
 describe("JL-067: getUserRentalOrders paginated event fallback, completeness & resumed-slice safety", () => {
@@ -722,10 +804,14 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
 
     for (const badMeta of [
       { links: { next: "https://evil.example/v1/contracts/T/events?page=2" } },
+      { links: { next: "https://evil.example/v1/contracts/T/events?fingerprint=stolen_fp" } },
       { links: { next: "http://[::1" } },
       { links: { next: "https://nile.trongrid.io/v1/contracts/TSos1xxjqMrGKBxycVmtgrnFvv9M6FDFUX/events?event_name=OtherEvent&only_confirmed=true&limit=200" } },
+      { links: { next: "https://nile.trongrid.io/v1/contracts/TSos1xxjqMrGKBxycVmtgrnFvv9M6FDFUX/events?event_name=OtherEvent&fingerprint=tampered_fp" } },
       { links: { next: "   " } },
+      { links: "not-an-object" },
       { fingerprint: 12345 },
+      "not-an-object-meta",
     ]) {
       globalThis.fetch = vi.fn(async () => ({
         ok: true,
@@ -814,6 +900,71 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect((multiOrdersSmallReceiver as any).selfRentalsMerged).toBe(false);
     expect(multiOrdersSmallReceiver.receiverOrders).toHaveLength(2);
     expect((multiOrdersSmallReceiver as any).warning).toMatch(/self-rental/i);
+
+    // Single-page indexes that EXCEED pageSize after merging (10 receiver orders + 1 unique self-rental = 11 > pageSize 10):
+    // MUST NOT overflow pageSize or claim complete=true
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          total: 10,
+          receiverTotal: 10,
+          orders: [
+            { renter: RENTER, receiver: RENTER },
+            ...Array.from({ length: 9 }, (_, i) => ({ renter: RENTER, receiver: `${RECEIVER}_${i}` })),
+          ],
+          receiverOrders: Array.from({ length: 10 }, (_, i) => ({ renter: `${OTHER}_${i}`, receiver: RENTER })),
+        },
+      }),
+    })) as any;
+    const mergedOverflow = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
+    expect(mergedOverflow.receiverOrders).toHaveLength(10);
+    expect(mergedOverflow.receiverTotal).toBe(11);
+    expect(mergedOverflow.complete).toBe(false);
+    expect(mergedOverflow.completeness).toBe("incomplete");
+    expect((mergedOverflow as any).hasMore).toBe(false);
+    expect((mergedOverflow as any).selfRentalsMerged).toBe(false);
+    expect((mergedOverflow as any).omittedSelfRentalsCount).toBe(1);
+    expect((mergedOverflow as any).warning).toMatch(/pageSize >= 11/);
+
+    // Same dataset queried with pageSize=11 fits cleanly on one page and merges completely
+    const mergedFits = await getUserRentalOrders(RENTER, "receiver", 0, 11, "mainnet");
+    expect(mergedFits.receiverOrders).toHaveLength(11);
+    expect(mergedFits.receiverTotal).toBe(11);
+    expect(mergedFits.complete).toBe(true);
+    expect(mergedFits.completeness).toBe("complete");
+    expect((mergedFits as any).selfRentalsMerged).toBe(true);
+
+    // type='receiver' on page 0 MUST reject inconsistent empty `orders` when `total > 0` (falls back to event scan)
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("/strx/rent/allOrderList")) {
+        return {
+          ok: true,
+          json: async () => ({
+            code: 0,
+            data: {
+              total: 3,
+              receiverTotal: 1,
+              orders: [],
+              receiverOrders: [{ renter: OTHER, receiver: RENTER }],
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: [],
+          meta: { fingerprint: "fallback_fp" },
+        }),
+      };
+    }) as any;
+    const inconsistentReceiver = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet", { maxPages: 1 });
+    expect(inconsistentReceiver.source).toBe("on-chain-event-scan");
+    expect(inconsistentReceiver.complete).toBe(false);
   });
 
   it("rejects cross-origin eventCursor URLs and throws instead of returning total=0 when both backend API and event scan fail", async () => {

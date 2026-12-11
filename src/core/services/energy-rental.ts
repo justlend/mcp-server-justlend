@@ -9,6 +9,7 @@
  * - Return/cancel energy rental (with order existence checks)
  */
 
+import { TronWeb } from "tronweb";
 import { getTronWeb } from "./clients.js";
 import { getSigningClient } from "./wallet.js";
 import { getJustLendAddresses, getApiHost, getNetworkConfig } from "../chains.js";
@@ -46,6 +47,11 @@ function parseFiniteNonNegative(value: unknown): number | null {
 function parseFinitePositive(value: unknown): number | null {
   const num = parseFiniteNonNegative(value);
   return num !== null && num > 0 ? num : null;
+}
+
+function parseNonNegativeInteger(value: unknown): number | null {
+  const num = parseFiniteNonNegative(value);
+  return num !== null && Number.isInteger(num) ? num : null;
 }
 
 /**
@@ -201,14 +207,9 @@ export async function getEnergyRentalDashboard(network = "mainnet") {
     undefined,
     "Timed out while loading global energy parameters",
   );
-  const totalEnergyLimit = Number(resource?.TotalEnergyLimit);
-  const totalEnergyWeight = Number(resource?.TotalEnergyWeight);
-  if (
-    !Number.isFinite(totalEnergyLimit) ||
-    totalEnergyLimit <= 0 ||
-    !Number.isFinite(totalEnergyWeight) ||
-    totalEnergyWeight <= 0
-  ) {
+  const totalEnergyLimit = parseFinitePositive(resource?.TotalEnergyLimit);
+  const totalEnergyWeight = parseFinitePositive(resource?.TotalEnergyWeight);
+  if (totalEnergyLimit === null || totalEnergyWeight === null) {
     throw new Error(
       `Failed to read on-chain global energy resources on ${network}: missing TotalEnergyLimit/TotalEnergyWeight`,
     );
@@ -713,6 +714,14 @@ function extractNextEventPage(
   allowedOrigin: string,
   allowedPathname: string,
 ): { nextUrl: string | null; nextCursor: string | null; error?: string } {
+  if (meta !== undefined && meta !== null && (typeof meta !== "object" || Array.isArray(meta))) {
+    return {
+      nextUrl: null,
+      nextCursor: null,
+      error: "TronGrid returned a malformed non-object meta payload",
+    };
+  }
+
   const hasFingerprintProp = meta?.fingerprint !== undefined && meta?.fingerprint !== null;
   if (hasFingerprintProp && typeof meta.fingerprint !== "string") {
     return {
@@ -725,6 +734,20 @@ function extractNextEventPage(
     typeof meta?.fingerprint === "string" && meta.fingerprint.trim()
       ? meta.fingerprint.trim()
       : null;
+
+  if (meta?.links !== undefined && meta?.links !== null && (typeof meta.links !== "object" || Array.isArray(meta.links))) {
+    if (rawFingerprint) {
+      return {
+        nextUrl: `${baseEventUrl}&fingerprint=${encodeURIComponent(rawFingerprint)}`,
+        nextCursor: rawFingerprint,
+      };
+    }
+    return {
+      nextUrl: null,
+      nextCursor: null,
+      error: "TronGrid returned a malformed non-object meta.links payload",
+    };
+  }
 
   const hasNextLinkProp = meta?.links?.next !== undefined && meta?.links?.next !== null;
   if (hasNextLinkProp && typeof meta.links.next !== "string") {
@@ -762,41 +785,42 @@ function extractNextEventPage(
   if (rawNextLink) {
     try {
       const parsed = new URL(rawNextLink, baseEventUrl);
-      const linkFingerprint = parsed.searchParams.get("fingerprint")?.trim() || rawFingerprint;
-      // Prefer reconstructing from baseEventUrl whenever a fingerprint is available so query guards
-      // (event_name=RentResource, only_confirmed=true, limit=200) are never altered.
-      if (linkFingerprint) {
-        return {
-          nextUrl: `${baseEventUrl}&fingerprint=${encodeURIComponent(linkFingerprint)}`,
-          nextCursor: linkFingerprint,
-        };
-      }
-      if (
+      const isTrustedEndpoint =
         parsed.origin === allowedOrigin &&
         parsed.pathname === allowedPathname &&
-        parsed.searchParams.get("event_name") === "RentResource" &&
-        parsed.searchParams.get("only_confirmed") === "true" &&
-        parsed.toString() !== baseEventUrl
-      ) {
-        return {
-          nextUrl: parsed.toString(),
-          nextCursor: parsed.toString(),
-        };
+        (!parsed.searchParams.has("event_name") || parsed.searchParams.get("event_name") === "RentResource") &&
+        (!parsed.searchParams.has("only_confirmed") || parsed.searchParams.get("only_confirmed") === "true");
+
+      if (isTrustedEndpoint) {
+        const linkFingerprint = parsed.searchParams.get("fingerprint")?.trim() || rawFingerprint;
+        // Prefer reconstructing from baseEventUrl whenever a fingerprint is available so query guards
+        // (event_name=RentResource, only_confirmed=true, limit=200) are never altered.
+        if (linkFingerprint) {
+          return {
+            nextUrl: `${baseEventUrl}&fingerprint=${encodeURIComponent(linkFingerprint)}`,
+            nextCursor: linkFingerprint,
+          };
+        }
+        if (
+          parsed.searchParams.get("event_name") === "RentResource" &&
+          parsed.searchParams.get("only_confirmed") === "true" &&
+          parsed.toString() !== baseEventUrl
+        ) {
+          return {
+            nextUrl: parsed.toString(),
+            nextCursor: parsed.toString(),
+          };
+        }
       }
     } catch {
-      if (rawFingerprint) {
-        return {
-          nextUrl: `${baseEventUrl}&fingerprint=${encodeURIComponent(rawFingerprint)}`,
-          nextCursor: rawFingerprint,
-        };
-      }
+      // Fall through to fail-closed error below (never treat an unparseable next link as stream end)
     }
-    // meta.links.next was present (indicating more pages exist), yet unusable/untrusted and no fingerprint was provided.
-    // Never treat an unusable next-page link as end-of-stream.
+    // meta.links.next was present (indicating more pages exist), yet unusable/untrusted.
+    // Never extract a fingerprint from a cross-origin/tampered link and never treat it as end-of-stream.
     return {
       nextUrl: null,
       nextCursor: null,
-      error: "TronGrid returned an unusable or untrusted next-page link without a valid fingerprint",
+      error: "TronGrid returned an unusable or untrusted next-page link",
     };
   }
 
@@ -897,7 +921,11 @@ export async function getOrdersFromContractEvents(
       throw new Error(`Invalid event address hex: ${trimmed}`);
     }
     const tronHex = cleanHex.length === 42 && cleanHex.startsWith("41") ? cleanHex : "41" + cleanHex;
-    const b58 = tronWeb.address.fromHex(tronHex);
+    const fromHexFn =
+      typeof tronWeb.address?.fromHex === "function"
+        ? (h: string) => tronWeb.address.fromHex(h)
+        : (h: string) => TronWeb.address.fromHex(h);
+    const b58 = fromHexFn(tronHex);
     if (typeof b58 !== "string" || !TRON_ADDRESS_RE.test(b58)) {
       throw new Error(`Decoded invalid TRON address from event: ${trimmed}`);
     }
@@ -932,6 +960,10 @@ export async function getOrdersFromContractEvents(
 
       for (const event of json.data) {
         if (!event || typeof event !== "object") {
+          unverifiedEvents += 1;
+          continue;
+        }
+        if ((event as any).event_name !== undefined && (event as any).event_name !== "RentResource") {
           unverifiedEvents += 1;
           continue;
         }
@@ -1126,16 +1158,30 @@ export async function getUserRentalOrders(
       const renterOrders: any[] = data.orders;
       const receiverOrders: any[] = data.receiverOrders;
 
-      const parsedApiTotal = parseFiniteNonNegative(data.total);
-      const parsedApiReceiverTotal = parseFiniteNonNegative(data.receiverTotal);
+      const parsedApiTotal = parseNonNegativeInteger(data.total);
+      const parsedApiReceiverTotal = parseNonNegativeInteger(data.receiverTotal);
 
-      // Reject inconsistent backend pagination claiming orders exist on this page while returning an empty array.
+      // Reject inconsistent backend pagination:
+      // 1. Empty page when total claims orders exist at this offset (check orders on page 0 for type='receiver' too,
+      //    because self-rental detection relies on page 0 of orders).
+      // 2. Understated total smaller than the offset + returned rows.
       if (
-        (type !== "receiver" && parsedApiTotal !== null && page * pageSize < parsedApiTotal && renterOrders.length === 0) ||
+        ((type !== "receiver" || page === 0) &&
+          parsedApiTotal !== null &&
+          page * pageSize < parsedApiTotal &&
+          renterOrders.length === 0) ||
         (type !== "renter" &&
           parsedApiReceiverTotal !== null &&
           page * pageSize < parsedApiReceiverTotal &&
-          receiverOrders.length === 0)
+          receiverOrders.length === 0) ||
+        ((type !== "receiver" || page === 0) &&
+          parsedApiTotal !== null &&
+          renterOrders.length > 0 &&
+          parsedApiTotal < page * pageSize + renterOrders.length) ||
+        (type !== "renter" &&
+          parsedApiReceiverTotal !== null &&
+          receiverOrders.length > 0 &&
+          parsedApiReceiverTotal < page * pageSize + receiverOrders.length)
       ) {
         throw new Error(
           `Rental order API returned inconsistent pagination on page ${page} ` +
@@ -1155,22 +1201,51 @@ export async function getUserRentalOrders(
           : (page + 1) * pageSize < parsedApiReceiverTotal ||
             (receiverOrders.length > 0 && page * pageSize + receiverOrders.length < parsedApiReceiverTotal);
 
-      // Self-rentals (renter === receiver) can only be safely deduplicated and merged into receiverOrders
-      // when BOTH lists fit on a single complete page (page === 0 and no additional pages on either list).
-      // Merging page-by-page across multi-page queries would either duplicate a self-rental across pages
-      // or miss a self-rental that sits on a later page of `orders`.
-      const singlePageComplete = page === 0 && !hasMoreRenterRaw && !hasMoreReceiverRaw;
+      // Self-rentals (renter === receiver === address) can only be safely deduplicated and merged into receiverOrders
+      // when BOTH backend lists fit on page 0 AND the merged receiver list STILL fits within pageSize.
+      // Merging page-by-page across multi-page queries would duplicate/miss self-rentals, and merging when
+      // receiverOrders.length + uniqueSelfRentals.length > pageSize would overflow pageSize or misreport a
+      // multi-page merged list as a single complete page.
+      const bothBackendListsSinglePage = page === 0 && !hasMoreRenterRaw && !hasMoreReceiverRaw;
       let resolvedReceiverOrders = receiverOrders;
       let selfRentalsMerged = false;
+      let singlePageComplete = bothBackendListsSinglePage;
+      let omittedSelfRentalsCount = 0;
+      let mergedReceiverTotal: number | null = null;
+      let mergeOverflowWarning: string | undefined;
 
-      if (singlePageComplete && type !== "renter") {
-        const selfRentalOrders = renterOrders.filter((o: any) => o && o.renter === o.receiver);
-        const receiverKeys = new Set(receiverOrders.map((o: any) => `${o?.renter}-${o?.receiver}`));
-        const uniqueSelfRentals = selfRentalOrders.filter(
-          (o: any) => !receiverKeys.has(`${o.renter}-${o.receiver}`),
+      if (bothBackendListsSinglePage && type !== "renter") {
+        const receiverKeys = new Set(
+          receiverOrders
+            .filter((o: any) => o && typeof o.renter === "string" && typeof o.receiver === "string")
+            .map((o: any) => `${o.renter}-${o.receiver}`),
         );
-        resolvedReceiverOrders = [...receiverOrders, ...uniqueSelfRentals];
-        selfRentalsMerged = true;
+        const seenSelfKeys = new Set<string>();
+        const uniqueSelfRentals = renterOrders.filter((o: any) => {
+          if (!o || typeof o.renter !== "string" || typeof o.receiver !== "string") return false;
+          if (o.renter !== o.receiver || o.renter !== address) return false;
+          const key = `${o.renter}-${o.receiver}`;
+          if (receiverKeys.has(key) || seenSelfKeys.has(key)) return false;
+          seenSelfKeys.add(key);
+          return true;
+        });
+
+        const totalAfterMerge = receiverOrders.length + uniqueSelfRentals.length;
+        mergedReceiverTotal = totalAfterMerge;
+        if (totalAfterMerge <= pageSize) {
+          resolvedReceiverOrders = [...receiverOrders, ...uniqueSelfRentals];
+          selfRentalsMerged = true;
+          singlePageComplete = true;
+        } else {
+          resolvedReceiverOrders = receiverOrders.slice(0, pageSize);
+          selfRentalsMerged = false;
+          singlePageComplete = false;
+          omittedSelfRentalsCount = totalAfterMerge - resolvedReceiverOrders.length;
+          mergeOverflowWarning =
+            `Merged receiverOrders (${totalAfterMerge} items, including ${uniqueSelfRentals.length} self-rental(s)) ` +
+            `exceeds pageSize (${pageSize}) and cannot fit on a single page; backend page 1 has no additional rows. ` +
+            `Re-query with pageSize >= ${totalAfterMerge}, or query type='renter' / get_energy_rent_info(address, address) to read self-rentals.`;
+        }
       }
 
       const effectiveTotal =
@@ -1181,15 +1256,16 @@ export async function getUserRentalOrders(
           : page === 0 && renterOrders.length < pageSize
             ? renterOrders.length
             : null;
-      const effectiveReceiverTotal = singlePageComplete && type !== "renter"
-        ? resolvedReceiverOrders.length
-        : parsedApiReceiverTotal !== null
-          ? receiverOrders.length > 0
-            ? Math.max(parsedApiReceiverTotal, page * pageSize + receiverOrders.length)
-            : parsedApiReceiverTotal
-          : page === 0 && receiverOrders.length < pageSize
-            ? receiverOrders.length
-            : null;
+      const effectiveReceiverTotal =
+        mergedReceiverTotal !== null && type !== "renter"
+          ? mergedReceiverTotal
+          : parsedApiReceiverTotal !== null
+            ? receiverOrders.length > 0
+              ? Math.max(parsedApiReceiverTotal, page * pageSize + receiverOrders.length)
+              : parsedApiReceiverTotal
+            : page === 0 && receiverOrders.length < pageSize
+              ? receiverOrders.length
+              : null;
 
       const hasMore =
         type === "renter"
@@ -1204,10 +1280,11 @@ export async function getUserRentalOrders(
           : singlePageComplete;
       const completeness: DataCompleteness = complete ? "complete" : "incomplete";
 
-      const multiPageSelfRentalWarning =
-        type !== "renter" && !singlePageComplete
+      const selfRentalWarning =
+        mergeOverflowWarning ||
+        (type !== "renter" && !bothBackendListsSinglePage
           ? "Multi-page backend response: receiverOrders reflects backend receiverOrders only without cross-page self-rental merging (to prevent cross-page duplication or omission). Query type='renter' or get_energy_rent_info(address, address) to verify any self-rental."
-          : undefined;
+          : undefined);
 
       if (type === "renter") {
         return {
@@ -1235,10 +1312,11 @@ export async function getUserRentalOrders(
           completeness,
           hasMore,
           selfRentalsMerged,
+          ...(omittedSelfRentalsCount > 0 ? { omittedSelfRentalsCount } : {}),
           page,
           pageSize,
           cursor: null,
-          ...(multiPageSelfRentalWarning ? { warning: multiPageSelfRentalWarning } : {}),
+          ...(selfRentalWarning ? { warning: selfRentalWarning } : {}),
         };
       }
 
@@ -1252,10 +1330,11 @@ export async function getUserRentalOrders(
         completeness,
         hasMore,
         selfRentalsMerged,
+        ...(omittedSelfRentalsCount > 0 ? { omittedSelfRentalsCount } : {}),
         page,
         pageSize,
         cursor: null,
-        ...(multiPageSelfRentalWarning ? { warning: multiPageSelfRentalWarning } : {}),
+        ...(selfRentalWarning ? { warning: selfRentalWarning } : {}),
       };
     } catch (error: any) {
       apiError = error?.message || String(error);
@@ -1301,10 +1380,14 @@ export async function getUserRentalOrders(
   const warning = eventOrders.resumedFromCursor
     ? eventOrders.reachedEnd
       ? "Resumed from eventCursor and reached the end of the event stream. Results cover only the slice starting at eventCursor (total/receiverTotal are null); merge with earlier slices to determine global totals."
-      : "Resumed from eventCursor and scan did not reach the end or encountered unverified events/pairs. Results cover only a partial slice (total/receiverTotal are null); pass cursor to continue and merge all slices."
+      : eventOrders.cursor
+        ? "Resumed from eventCursor and scan did not reach the end or encountered unverified events/pairs. Results cover only a partial slice (total/receiverTotal are null); pass cursor to continue and merge all slices."
+        : `Resumed from eventCursor and scan ended prematurely (${eventOrders.error || "unverified events/pairs"}); results cover only a partial slice (total/receiverTotal are null). Query get_energy_rent_info directly for known counterparties.`
     : eventOrders.unverifiedEvents > 0
       ? `On-chain event scan encountered ${eventOrders.unverifiedEvents} malformed or unparseable RentResource event(s) that could not be verified; cannot determine global totals or conclude there are no active orders. Query get_energy_rent_info directly for known counterparties.`
-      : "On-chain event scan did not complete all pages or could not verify every candidate pair; cannot determine global totals or conclude there are no other active orders. Pass eventCursor to continue scanning or query get_energy_rent_info directly.";
+      : eventOrders.cursor
+        ? "On-chain event scan did not complete all pages or could not verify every candidate pair; cannot determine global totals or conclude there are no other active orders. Pass eventCursor to continue scanning or query get_energy_rent_info directly."
+        : `On-chain event scan could not verify completeness (${eventOrders.error || "unverified candidate pairs"}); cannot determine global totals or conclude there are no other active orders. Query get_energy_rent_info directly for known counterparties.`;
 
   return {
     total: null,
@@ -1323,6 +1406,7 @@ export async function getUserRentalOrders(
     unverifiedEvents: eventOrders.unverifiedEvents,
     unverifiedPairs: eventOrders.unverifiedPairs,
     ...(eventOrders.unverifiedPairAddresses ? { unverifiedPairAddresses: eventOrders.unverifiedPairAddresses } : {}),
+    ...(eventOrders.error ? { scanError: eventOrders.error } : {}),
     warning,
   };
 }
@@ -1426,7 +1510,7 @@ export async function resolveExistingRentalRemainingSeconds(
       const json = await resp.json();
       const orders: any[] = json?.code === 0 && Array.isArray(json?.data?.orders) ? json.data.orders : [];
       const matchingOrder = orders.find(
-        (o: any) => o.receiver === receiverAddress && o.renter === renterAddress,
+        (o: any) => o && o.receiver === receiverAddress && o.renter === renterAddress,
       );
       if (matchingOrder) {
         const parsed = parseFiniteNonNegative(matchingOrder.canRentSeconds);
@@ -1594,6 +1678,9 @@ export async function rentEnergy(
 
   const tronWebForCheck = await getSigningClient(network);
   const walletAddress = tronWebForCheck.defaultAddress.base58 as string;
+  if (!walletAddress) {
+    throw new Error("Wallet not configured");
+  }
   const existingRental = await getRentInfo(walletAddress, receiverAddress, network);
   const isRenewal = existingRental.hasActiveRental;
 
@@ -1647,6 +1734,9 @@ export async function rentEnergy(
   }
 
   const stakeAmountSun = BigInt(Math.round(priceEstimate.trxAmount * TRX_PRECISION));
+  if (stakeAmountSun <= 0n) {
+    throw new Error("Calculated rental TRX stake amount must be positive");
+  }
   const prepaymentSun = computePrepaymentSun(priceEstimate.totalPrepayment);
   const requiredPrepaymentTrx = Number(prepaymentSun) / TRX_PRECISION;
 
@@ -1702,24 +1792,29 @@ export async function rentEnergy(
     );
   }
 
-  // Final pre-sign re-verification right before safeSend: abort if order existence or
-  // renewal balance changed while quoting/checking balance/resources.
-  const latestRental = await getRentInfo(walletAddress, receiverAddress, network);
   const expectedMode = options.expectedIsRenewal ?? isRenewal;
-  if (latestRental.hasActiveRental !== expectedMode) {
-    throw new Error(
-      expectedMode
-        ? `Active rental for ${receiverAddress} closed before signing; aborting to avoid opening an unintended new rental. Re-run calculate_energy_rental_price and obtain fresh user confirmation.`
-        : `An active rental for ${receiverAddress} appeared before signing; aborting to avoid an unintended renewal. Re-run calculate_energy_rental_price and obtain fresh user confirmation.`,
-    );
-  }
-  if (isRenewal && latestRental.rentBalanceAmount.raw !== existingRental.rentBalanceAmount.raw) {
-    throw new Error(
-      `Existing rental balance for ${receiverAddress} changed before signing ` +
-      `(${existingRental.rentBalance} TRX -> ${latestRental.rentBalance} TRX); ` +
-      `re-run calculate_energy_rental_price and obtain fresh user confirmation.`,
-    );
-  }
+  const verifyOrderStateBeforeSign = async (): Promise<void> => {
+    const latestRental = await getRentInfo(walletAddress, receiverAddress, network);
+    if (latestRental.hasActiveRental !== expectedMode) {
+      throw new Error(
+        expectedMode
+          ? `Active rental for ${receiverAddress} closed before signing; aborting to avoid opening an unintended new rental. Re-run calculate_energy_rental_price and obtain fresh user confirmation.`
+          : `An active rental for ${receiverAddress} appeared before signing; aborting to avoid an unintended renewal. Re-run calculate_energy_rental_price and obtain fresh user confirmation.`,
+      );
+    }
+    if (isRenewal && latestRental.rentBalanceAmount.raw !== existingRental.rentBalanceAmount.raw) {
+      throw new Error(
+        `Existing rental balance for ${receiverAddress} changed before signing ` +
+        `(${existingRental.rentBalance} TRX -> ${latestRental.rentBalance} TRX); ` +
+        `re-run calculate_energy_rental_price and obtain fresh user confirmation.`,
+      );
+    }
+  };
+
+  // Re-verify order existence and renewal balance both right before safeSend (catching outer resource-check
+  // mutations early) AND via safeSend's `beforeSign` hook right before `signTransactionWithWallet` (catching
+  // mutations occurring during safeSend's internal simulation, resource check, or tx construction).
+  await verifyOrderStateBeforeSign();
 
   const addrs = getJustLendAddresses(network);
 
@@ -1730,6 +1825,7 @@ export async function rentEnergy(
     args: [receiverAddress, stakeAmountSun.toString(), 1],
     callValue: prepaymentSun.toString(),
     feeLimit: DEFAULT_FEE_LIMIT,
+    beforeSign: verifyOrderStateBeforeSign,
   }, network);
 
   return {
@@ -1771,6 +1867,9 @@ export async function returnEnergyRental(
   }
   const tronWeb = await getSigningClient(network);
   const walletAddress = tronWeb.defaultAddress.base58 as string;
+  if (!walletAddress) {
+    throw new Error("Wallet not configured");
+  }
   const addrs = getJustLendAddresses(network);
 
   // Determine renter and receiver based on caller type
@@ -1790,12 +1889,28 @@ export async function returnEnergyRental(
   const methodName = endOrderType === "receiver" ? "returnResourceByReceiver" : "returnResource";
   const targetAddress = counterpartyAddress;
 
+  const verifyReturnOrderBeforeSign = async (): Promise<void> => {
+    const latestRentInfo = await getRentInfo(renter, receiver, network);
+    if (!latestRentInfo.hasActiveRental) {
+      throw new Error(
+        `Active energy rental from renter ${renter} to receiver ${receiver} closed before signing; aborting return.`,
+      );
+    }
+    if (latestRentInfo.rentBalanceAmount.raw !== rentInfo.rentBalanceAmount.raw) {
+      throw new Error(
+        `Active energy rental balance for ${renter} -> ${receiver} changed before signing ` +
+        `(${rentInfo.rentBalance} TRX -> ${latestRentInfo.rentBalance} TRX); re-check before retrying return.`,
+      );
+    }
+  };
+
   const { txID: txId } = await safeSend({
     address: addrs.strx.market,
     abi: ENERGY_MARKET_ABI,
     functionName: methodName,
     args: [targetAddress, stakeAmountSun.toString(), 1],
     feeLimit: DEFAULT_FEE_LIMIT,
+    beforeSign: verifyReturnOrderBeforeSign,
   }, network);
 
   let txInfo: any = null;
@@ -1807,18 +1922,35 @@ export async function returnEnergyRental(
     logEnergyRentalFallback(`Could not fetch ReturnResource receipt for ${txId}: ${receiptLookupError}`);
   }
 
+  // Verify receipt tx ID when provided by the node
+  if (txInfo && typeof txInfo.id === "string" && txInfo.id.trim()) {
+    const receiptTxId = txInfo.id.trim().replace(/^0x/i, "").toLowerCase();
+    const expectedTxId = txId.trim().replace(/^0x/i, "").toLowerCase();
+    if (receiptTxId !== expectedTxId) {
+      throw new Error(`Return energy rental receipt ID mismatch: expected ${txId}, got ${txInfo.id}`);
+    }
+  }
+
   // Fail loudly if the receipt explicitly reports an on-chain execution failure (REVERT, OUT_OF_ENERGY, FAILED, etc.)
   if (txInfo) {
     const receiptResult = txInfo.receipt?.result;
     const topLevelResult = txInfo.result;
-    const contractRet = txInfo.ret?.[0]?.contractRet;
+    const failedRetEntry = Array.isArray(txInfo.ret)
+      ? txInfo.ret.find((r: any) => typeof r?.contractRet === "string" && r.contractRet !== "SUCCESS")
+      : undefined;
+    const contractRet = failedRetEntry?.contractRet ?? txInfo.ret?.[0]?.contractRet;
     const explicitFailure =
       (typeof receiptResult === "string" && receiptResult !== "SUCCESS") ||
-      topLevelResult === "FAILED" ||
-      (typeof contractRet === "string" && contractRet !== "SUCCESS");
+      (typeof topLevelResult === "string" && topLevelResult !== "SUCCESS") ||
+      topLevelResult === false ||
+      Boolean(failedRetEntry);
 
     if (explicitFailure) {
-      const statusLabel = receiptResult || contractRet || topLevelResult || "FAILED";
+      const statusLabel =
+        (typeof receiptResult === "string" && receiptResult !== "SUCCESS" ? receiptResult : undefined) ||
+        (typeof contractRet === "string" && contractRet !== "SUCCESS" ? contractRet : undefined) ||
+        (typeof topLevelResult === "string" && topLevelResult !== "SUCCESS" ? topLevelResult : undefined) ||
+        "FAILED";
       const decodedReason =
         typeof txInfo.resMessage === "string" && /^[0-9a-fA-F]+$/.test(txInfo.resMessage) && txInfo.resMessage.length > 0
           ? Buffer.from(txInfo.resMessage, "hex").toString("utf8")
@@ -1840,55 +1972,104 @@ export async function returnEnergyRental(
   let actualSubedSecurityDeposit: number | null = null;
   let actualUsageRental: number | null = null;
 
-  const toNormalizedAddressHex = (addr: string): string | null => {
+  const toNormalizedAddressHex = (addr: unknown): string | null => {
+    if (typeof addr !== "string") return null;
     const trimmed = addr.trim();
     if (!trimmed) return null;
-    if (trimmed.startsWith("T") && typeof tronWeb.address?.toHex === "function") {
-      return tronWeb.address
-        .toHex(trimmed)
-        .replace(/^0x/i, "")
-        .replace(/^41/i, "")
-        .toLowerCase();
+    if (TRON_ADDRESS_RE.test(trimmed)) {
+      const toHexFn =
+        typeof tronWeb.address?.toHex === "function"
+          ? (a: string) => tronWeb.address.toHex(a)
+          : (a: string) => TronWeb.address.toHex(a);
+      try {
+        const hex = String(toHexFn(trimmed)).replace(/^0x/i, "").toLowerCase();
+        const normalized = hex.length === 42 && hex.startsWith("41") ? hex.slice(2) : hex;
+        return /^[0-9a-f]{40}$/.test(normalized) ? normalized : null;
+      } catch {
+        return null;
+      }
     }
-    const clean = trimmed.replace(/^0x/i, "").replace(/^41/i, "").toLowerCase();
-    return /^[0-9a-f]{40}$/.test(clean) ? clean : null;
+    const clean = trimmed.replace(/^0x/i, "").toLowerCase();
+    const normalized = clean.length === 42 && clean.startsWith("41") ? clean.slice(2) : clean;
+    return /^[0-9a-f]{40}$/.test(normalized) ? normalized : null;
+  };
+
+  const parseTopicAddressHex = (topic: unknown): string | null => {
+    if (typeof topic !== "string") return null;
+    const clean = topic.trim().replace(/^0x/i, "").toLowerCase();
+    const match = /^0{24}([0-9a-f]{40})$/.exec(clean);
+    return match ? match[1] : null;
   };
 
   const marketHexNoPrefix = toNormalizedAddressHex(addrs.strx.market);
   const renterHexNoPrefix = toNormalizedAddressHex(renter);
   const receiverHexNoPrefix = toNormalizedAddressHex(receiver);
 
-  if (receiptSucceeded && txInfo && Array.isArray(txInfo.log) && txInfo.log.length > 0) {
-    const RETURN_RESOURCE_TOPIC = tronWeb
-      .sha3("ReturnResource(address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256)")
-      ?.replace(/^0x/i, "")
-      .toLowerCase();
+  const rawTopic =
+    typeof tronWeb.sha3 === "function"
+      ? tronWeb.sha3("ReturnResource(address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256)")
+      : TronWeb.sha3("ReturnResource(address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256)");
+  const normalizedTopic =
+    typeof rawTopic === "string" ? rawTopic.trim().replace(/^0x/i, "").toLowerCase() : "";
+  const RETURN_RESOURCE_TOPIC = /^[0-9a-f]{64}$/.test(normalizedTopic) ? normalizedTopic : null;
+
+  if (
+    receiptSucceeded &&
+    txInfo &&
+    Array.isArray(txInfo.log) &&
+    txInfo.log.length > 0 &&
+    marketHexNoPrefix !== null &&
+    renterHexNoPrefix !== null &&
+    receiverHexNoPrefix !== null &&
+    RETURN_RESOURCE_TOPIC !== null
+  ) {
+    const matchedReturns: Array<{
+      subedAmount: number;
+      usageRental: number;
+      subedSecurityDeposit: number;
+    }> = [];
 
     for (const log of txInfo.log) {
-      if (log.address && marketHexNoPrefix) {
-        const logAddrHex = toNormalizedAddressHex(String(log.address));
-        if (logAddrHex !== marketHexNoPrefix) continue;
+      if (!log || typeof log !== "object") continue;
+
+      // Require emitting contract address to be present and match the JustLend market contract
+      const logAddrHex = toNormalizedAddressHex((log as any).address);
+      if (!logAddrHex || logAddrHex !== marketHexNoPrefix) continue;
+
+      // Require exact 3 topics: [topic0, indexed renter, indexed receiver]
+      const topics = (log as any).topics;
+      if (!Array.isArray(topics) || topics.length !== 3) continue;
+
+      const topic0 = typeof topics[0] === "string" ? topics[0].trim().replace(/^0x/i, "").toLowerCase() : "";
+      if (topic0 !== RETURN_RESOURCE_TOPIC) continue;
+
+      const topic1Addr = parseTopicAddressHex(topics[1]);
+      const topic2Addr = parseTopicAddressHex(topics[2]);
+      if (topic1Addr !== renterHexNoPrefix || topic2Addr !== receiverHexNoPrefix) continue;
+
+      if (typeof (log as any).data !== "string") continue;
+      const cleanData = (log as any).data.trim().replace(/^0x/i, "");
+      // ReturnResource non-indexed fields: exactly 7 uint256 words = 448 hex chars
+      if (cleanData.length !== 448 || !/^[0-9a-fA-F]+$/.test(cleanData)) continue;
+
+      const resourceTypeWord = BigInt("0x" + cleanData.slice(64, 128));
+      if (resourceTypeWord !== 1n) continue;
+
+      const subedAmount = Number(BigInt("0x" + cleanData.slice(0, 64))) / TRX_PRECISION;
+      const usageRental = Number(BigInt("0x" + cleanData.slice(128, 192))) / TRX_PRECISION;
+      const subedSecurityDeposit = Number(BigInt("0x" + cleanData.slice(192, 256))) / TRX_PRECISION;
+      if (!Number.isFinite(subedAmount) || !Number.isFinite(usageRental) || !Number.isFinite(subedSecurityDeposit)) {
+        continue;
       }
-      const topics = log.topics || [];
-      const topic0 = typeof topics[0] === "string" ? topics[0].replace(/^0x/i, "").toLowerCase() : "";
-      if (RETURN_RESOURCE_TOPIC && topic0 === RETURN_RESOURCE_TOPIC) {
-        if (topics.length >= 3 && renterHexNoPrefix && receiverHexNoPrefix) {
-          const topic1Addr = String(topics[1]).replace(/^0x/i, "").toLowerCase().slice(-40);
-          const topic2Addr = String(topics[2]).replace(/^0x/i, "").toLowerCase().slice(-40);
-          if (topic1Addr !== renterHexNoPrefix || topic2Addr !== receiverHexNoPrefix) continue;
-        }
-        const cleanData = String(log.data || "").replace(/^0x/i, "");
-        // ReturnResource non-indexed fields: exactly 7 uint256 words = 448 hex chars
-        if (cleanData.length === 448 && /^[0-9a-fA-F]+$/.test(cleanData)) {
-          const resourceTypeWord = BigInt("0x" + cleanData.slice(64, 128));
-          if (resourceTypeWord !== 1n) continue;
-          actualSubedAmount = Number(BigInt("0x" + cleanData.slice(0, 64))) / TRX_PRECISION;
-          actualUsageRental = Number(BigInt("0x" + cleanData.slice(128, 192))) / TRX_PRECISION;
-          actualSubedSecurityDeposit = Number(BigInt("0x" + cleanData.slice(192, 256))) / TRX_PRECISION;
-          receiptParsed = true;
-          break;
-        }
-      }
+
+      matchedReturns.push({ subedAmount, usageRental, subedSecurityDeposit });
+    }
+
+    if (matchedReturns.length === 1) {
+      actualSubedAmount = matchedReturns[0].subedAmount;
+      actualUsageRental = matchedReturns[0].usageRental;
+      actualSubedSecurityDeposit = matchedReturns[0].subedSecurityDeposit;
+      receiptParsed = true;
     }
   }
 
