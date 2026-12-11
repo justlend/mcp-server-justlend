@@ -717,6 +717,105 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(res.warning).toMatch(/malformed or unparseable/i);
   });
 
+  it("treats unusable, cross-origin, or tampered meta.links.next as incomplete scan error rather than stream end", async () => {
+    mockGetTronWeb.mockReturnValue(makeTronWeb(() => pad3Words(0, 0, 0)));
+
+    for (const badMeta of [
+      { links: { next: "https://evil.example/v1/contracts/T/events?page=2" } },
+      { links: { next: "http://[::1" } },
+      { links: { next: "https://nile.trongrid.io/v1/contracts/TSos1xxjqMrGKBxycVmtgrnFvv9M6FDFUX/events?event_name=OtherEvent&only_confirmed=true&limit=200" } },
+      { links: { next: "   " } },
+      { fingerprint: 12345 },
+    ]) {
+      globalThis.fetch = vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: [],
+          meta: badMeta,
+        }),
+      })) as any;
+
+      const res = await getUserRentalOrders(RENTER, "all", 0, 10, "nile");
+      expect(res.source).toBe("on-chain-event-scan");
+      expect(res.complete).toBe(false);
+      expect(res.completeness).toBe("incomplete");
+      expect((res as any).reachedEnd).toBe(false);
+      expect(res.total).toBeNull();
+      expect(res.receiverTotal).toBeNull();
+    }
+  });
+
+  it("merges self-rentals into receiverOrders only on complete single-page responses to prevent cross-page duplication or omission", async () => {
+    mockGetTronWeb.mockReturnValue(makeTronWeb(() => pad3Words(0, 0, 0)));
+
+    // Single-page complete: merges unique self-rental cleanly
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          total: 1,
+          receiverTotal: 1,
+          orders: [{ renter: RENTER, receiver: RENTER }],
+          receiverOrders: [{ renter: OTHER, receiver: RENTER }],
+        },
+      }),
+    })) as any;
+    const singlePage = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
+    expect(singlePage.complete).toBe(true);
+    expect((singlePage as any).selfRentalsMerged).toBe(true);
+    expect(singlePage.receiverOrders).toHaveLength(2);
+    expect(singlePage.receiverTotal).toBe(2);
+
+    // Multi-page: does NOT splice page-0 self-rental into receiverOrders (prevents cross-page duplication)
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          total: 15,
+          receiverTotal: 15,
+          orders: [
+            { renter: RENTER, receiver: RENTER },
+            ...Array.from({ length: 9 }, (_, i) => ({ renter: RENTER, receiver: `${RECEIVER}_${i}` })),
+          ],
+          receiverOrders: Array.from({ length: 10 }, (_, i) => ({ renter: `${OTHER}_${i}`, receiver: RENTER })),
+        },
+      }),
+    })) as any;
+    const multiPage = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
+    expect(multiPage.complete).toBe(false);
+    expect((multiPage as any).hasMore).toBe(true);
+    expect((multiPage as any).selfRentalsMerged).toBe(false);
+    expect(multiPage.receiverOrders).toHaveLength(10);
+    expect(multiPage.receiverTotal).toBe(15);
+    expect((multiPage as any).warning).toMatch(/self-rental/i);
+
+    // Multi-page orders + small receiverOrders: does NOT falsely claim complete=true (self-rental could be on orders page 1)
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          total: 15,
+          receiverTotal: 2,
+          orders: Array.from({ length: 10 }, (_, i) => ({ renter: RENTER, receiver: `${RECEIVER}_${i}` })),
+          receiverOrders: [
+            { renter: OTHER, receiver: RENTER },
+            { renter: RECEIVER, receiver: RENTER },
+          ],
+        },
+      }),
+    })) as any;
+    const multiOrdersSmallReceiver = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
+    expect(multiOrdersSmallReceiver.complete).toBe(false);
+    expect((multiOrdersSmallReceiver as any).hasMore).toBe(false);
+    expect((multiOrdersSmallReceiver as any).selfRentalsMerged).toBe(false);
+    expect(multiOrdersSmallReceiver.receiverOrders).toHaveLength(2);
+    expect((multiOrdersSmallReceiver as any).warning).toMatch(/self-rental/i);
+  });
+
   it("rejects cross-origin eventCursor URLs and throws instead of returning total=0 when both backend API and event scan fail", async () => {
     mockGetTronWeb.mockReturnValue(makeTronWeb(() => pad3Words(0, 0, 0)));
 
@@ -954,7 +1053,65 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     ).rejects.toThrow(/Expected a new rental/);
     expect(mockSafeSend).not.toHaveBeenCalled();
 
+    // 6. TOCTOU guard: if active order closes DURING checkResourceSufficiency (right before safeSend), MUST abort!
+    let orderClosedMidFlight = false;
+    let partialReturnMidFlight = false;
+    const midFlightTronWeb = makeTronWeb((selector) => {
+      if (selector === "getRentInfo(address,address,uint256)") {
+        return orderClosedMidFlight ? pad3Words(0, 1, 0) : pad3Words(100_000_000, 1, 0);
+      }
+      if (selector === "rentals(address,address,uint256)") {
+        if (orderClosedMidFlight) return pad3Words(0, 0, 1);
+        if (partialReturnMidFlight) return pad3Words(5_000_000_000, 100_000_000, 1);
+        return pad3Words(10_000_000_000, 100_000_000, 1);
+      }
+      if (selector === "liquidateThreshold()") return padUint(86400);
+      if (selector === "feeRatio()") return padUint(10_000_000_000_000_000n);
+      if (selector === "minFee()") return padUint(20_000_000);
+      if (selector === "totalDelegatedOfType(uint256)") return padUint(100_000_000_000n);
+      if (selector === "totalFrozenOfType(uint256)") return padUint(500_000_000_000n);
+      if (selector === "maxRentableOfType(uint256)") return padUint(200_000_000_000n);
+      if (selector === "rentPaused(uint256)") return padUint(0);
+      if (selector === "usageChargeRatio()") return padUint(500_000_000_000_000_000n);
+      if (selector === "_rentalRate(uint256,uint256)") return padUint(20_000_000_000n);
+      if (selector === "_stableRate(uint256)") return padUint(20_000_000_000n);
+      return null;
+    });
+    mockGetTronWeb.mockReturnValue(midFlightTronWeb);
+    mockGetSigningClient.mockResolvedValue(midFlightTronWeb);
+    mockCheckResourceSufficiency.mockImplementationOnce(async () => {
+      orderClosedMidFlight = true;
+      return { energyBurnTRX: "5", bandwidthBurnTRX: "0" };
+    });
+
+    await expect(
+      rentEnergy(RECEIVER, 300000, 7200, "mainnet", {
+        maxPrepaymentTrx: 10000,
+        expectedIsRenewal: true,
+      }),
+    ).rejects.toThrow(/closed before signing/);
+    expect(mockSafeSend).not.toHaveBeenCalled();
+
+    // 7. TOCTOU guard: if existing order's rentBalance changes during resource check, MUST abort!
+    orderClosedMidFlight = false;
+    mockCheckResourceSufficiency.mockImplementationOnce(async () => {
+      partialReturnMidFlight = true;
+      return { energyBurnTRX: "5", bandwidthBurnTRX: "0" };
+    });
+
+    await expect(
+      rentEnergy(RECEIVER, 300000, 7200, "mainnet", {
+        maxPrepaymentTrx: 10000,
+        expectedIsRenewal: true,
+      }),
+    ).rejects.toThrow(/balance.*changed before signing/i);
+    expect(mockSafeSend).not.toHaveBeenCalled();
+
     // Renewal below minimum 50,000 energy must reject at service layer too
+    orderClosedMidFlight = false;
+    partialReturnMidFlight = false;
+    mockGetTronWeb.mockReturnValue(tronWeb);
+    mockGetSigningClient.mockResolvedValue(tronWeb);
     await expect(
       rentEnergy(RECEIVER, 10000, 0, "mainnet", { maxPrepaymentTrx: 1000, expectedIsRenewal: true }),
     ).rejects.toThrow(/50,000/);

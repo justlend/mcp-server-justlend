@@ -426,8 +426,9 @@ export function registerEnergyTools(server: McpServer) {
     async ({ address, type = "all", page = 0, pageSize = 10, network = services.getGlobalNetwork(), eventCursor }) => {
       try {
         const addr = address || await services.getWalletAddress();
-        const orders = eventCursor
-          ? await services.getUserRentalOrders(addr, type, page, pageSize, network, { cursor: eventCursor })
+        const trimmedCursor = typeof eventCursor === "string" ? eventCursor.trim() : "";
+        const orders = trimmedCursor
+          ? await services.getUserRentalOrders(addr, type, page, pageSize, network, { cursor: trimmedCursor })
           : await services.getUserRentalOrders(addr, type, page, pageSize, network);
         return { content: [{ type: "text", text: JSON.stringify(orders, null, 2) }] };
       } catch (error: any) {
