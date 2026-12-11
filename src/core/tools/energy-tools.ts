@@ -252,7 +252,7 @@ export function registerEnergyTools(server: McpServer) {
     {
       description:
         "Calculate the cost to rent a specific amount of energy for a given duration from verified live on-chain inputs (fails closed if live parameters, rates, or existing-order state cannot be verified). " +
-        "Returns TRX amount needed, rental rate, fee, total prepayment, security deposit, daily cost, per-field data sources, and safe rentEnergyParams. " +
+        "Returns TRX amount needed, rental rate, fee, total prepayment, security deposit, daily cost, per-field data sources, and executable rentEnergyParams when receiverAddress is provided (null when receiverAddress is omitted because existing orders are not checked). " +
         "For NEW rentals: provide energyAmount (min 300,000) and durationHours (min 1). " +
         "For RENEWALS (existing active rental to receiverAddress): provide energyAmount (min 50,000) and receiverAddress. " +
         "durationHours is OPTIONAL and ADDITIVE for renewals (default 0 = keep existing remaining duration; > 0 adds hours on top of remaining duration and increases renewal prepayment). " +
@@ -308,6 +308,7 @@ export function registerEnergyTools(server: McpServer) {
                 type: "text", text: JSON.stringify({
                   ...estimate,
                   isRenewal: true,
+                  receiverChecked: true,
                   existingRemainingSeconds: remainingSeconds,
                   existingRemainingHours,
                   additionalDurationSeconds: additionalSeconds,
@@ -353,27 +354,49 @@ export function registerEnergyTools(server: McpServer) {
           typeof estimate.quotedPrepaymentTrx === "number" && Number.isFinite(estimate.quotedPrepaymentTrx)
             ? estimate.quotedPrepaymentTrx
             : Math.ceil(Math.round(estimate.totalPrepayment * 1e6 * 10) / 10) / 1e6;
+        if (receiverAddress) {
+          return {
+            content: [{
+              type: "text", text: JSON.stringify({
+                ...estimate,
+                isRenewal: false,
+                receiverChecked: true,
+                durationSeconds,
+                durationHours,
+                totalDurationSeconds: durationSeconds,
+                totalDurationHours: durationHours,
+                quotedPrepaymentTrx,
+                rentEnergyParams: {
+                  receiverAddress,
+                  energyAmount,
+                  durationHours,
+                  maxPrepaymentTrx: quotedPrepaymentTrx,
+                  expectedIsRenewal: false,
+                  network,
+                },
+                summary: `Renting ${energyAmount} energy for ${durationHours} hours costs ~${quotedPrepaymentTrx.toFixed(6)} TRX ` +
+                  `(daily: ${estimate.dailyRentalCost.toFixed(2)} TRX, deposit: ${estimate.securityDeposit.toFixed(2)} TRX). ` +
+                  `Pass receiverAddress=${receiverAddress}, maxPrepaymentTrx=${quotedPrepaymentTrx}, and expectedIsRenewal=false when confirming rent_energy.`,
+              }, null, 2)
+            }]
+          };
+        }
+
         return {
           content: [{
             type: "text", text: JSON.stringify({
               ...estimate,
-              isRenewal: false,
+              isRenewal: null,
+              receiverChecked: false,
               durationSeconds,
               durationHours,
               totalDurationSeconds: durationSeconds,
               totalDurationHours: durationHours,
               quotedPrepaymentTrx,
-              rentEnergyParams: {
-                ...(receiverAddress ? { receiverAddress } : {}),
-                energyAmount,
-                durationHours,
-                maxPrepaymentTrx: quotedPrepaymentTrx,
-                expectedIsRenewal: false,
-                network,
-              },
-              summary: `Renting ${energyAmount} energy for ${durationHours} hours costs ~${quotedPrepaymentTrx.toFixed(6)} TRX ` +
+              rentEnergyParams: null,
+              summary: `Estimated cost for renting ${energyAmount} energy for ${durationHours} hours as a new rental: ~${quotedPrepaymentTrx.toFixed(6)} TRX ` +
                 `(daily: ${estimate.dailyRentalCost.toFixed(2)} TRX, deposit: ${estimate.securityDeposit.toFixed(2)} TRX). ` +
-                `Pass maxPrepaymentTrx=${quotedPrepaymentTrx} and expectedIsRenewal=false when confirming rent_energy.`,
+                `receiverAddress was omitted, so existing active rentals were not checked and rentEnergyParams is null; re-run calculate_energy_rental_price with receiverAddress before calling rent_energy.`,
             }, null, 2)
           }]
         };

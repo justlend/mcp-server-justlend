@@ -36,12 +36,19 @@ function isNileNetwork(network: string): boolean {
   return n === "nile" || n === "testnet";
 }
 
+const STRICT_NON_NEGATIVE_DECIMAL_RE = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
 function parseFiniteNonNegative(value: unknown): number | null {
-  if (value === null || value === undefined || typeof value === "boolean") return null;
-  if (typeof value === "string" && value.trim() === "") return null;
-  const num = Number(value);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return num;
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || !STRICT_NON_NEGATIVE_DECIMAL_RE.test(trimmed)) return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  }
+  return null;
 }
 
 function parseFinitePositive(value: unknown): number | null {
@@ -51,7 +58,7 @@ function parseFinitePositive(value: unknown): number | null {
 
 function parseNonNegativeInteger(value: unknown): number | null {
   const num = parseFiniteNonNegative(value);
-  return num !== null && Number.isInteger(num) ? num : null;
+  return num !== null && Number.isSafeInteger(num) ? num : null;
 }
 
 /**
@@ -532,8 +539,8 @@ export async function calculateRentalPrice(
     throw new Error("Energy rental is currently paused");
   }
 
-  const energyStakePerTrx = Number(dashboard.energyStakePerTrx);
-  if (!energyStakePerTrx || energyStakePerTrx <= 0 || Number.isNaN(energyStakePerTrx)) {
+  const energyStakePerTrx = parseFinitePositive(dashboard.energyStakePerTrx);
+  if (energyStakePerTrx === null) {
     throw new Error("Invalid energyStakePerTrx from dashboard");
   }
 
@@ -547,6 +554,9 @@ export async function calculateRentalPrice(
 
   const rateInfo = await getRentalRate(trxAmount, network);
   const rate = rateInfo.effectiveRate;
+  if (!Number.isFinite(rate) || rate <= 0) {
+    throw new Error(`Invalid non-positive energy rental rate (${rate}) on ${network}`);
+  }
   const fee = Math.max(params.minFee, trxAmount * params.feeRatio);
 
   const totalPrepayment =
@@ -619,8 +629,8 @@ export async function calculateRenewalPrice(
     throw new Error("Energy rental is currently paused");
   }
 
-  const energyStakePerTrx = Number(dashboard.energyStakePerTrx);
-  if (!energyStakePerTrx || energyStakePerTrx <= 0 || Number.isNaN(energyStakePerTrx)) {
+  const energyStakePerTrx = parseFinitePositive(dashboard.energyStakePerTrx);
+  if (energyStakePerTrx === null) {
     throw new Error("Invalid energyStakePerTrx from dashboard");
   }
 
@@ -636,6 +646,9 @@ export async function calculateRenewalPrice(
   // Rate is based on the NEW/incremental amount
   const rateInfo = await getRentalRate(newTrxAmount, network);
   const rate = rateInfo.effectiveRate;
+  if (!Number.isFinite(rate) || rate <= 0) {
+    throw new Error(`Invalid non-positive energy rental rate (${rate}) on ${network}`);
+  }
 
   // Fee on total TRX amount
   const fee = Math.max(params.minFee, totalTrxAmount * params.feeRatio);
@@ -852,6 +865,12 @@ function resolveStartEventUrl(
     }
     if (parsed.origin !== allowedOrigin || parsed.pathname !== allowedPathname) {
       throw new Error("Invalid eventCursor: URL must match the network TronGrid contract events endpoint");
+    }
+    if (
+      (parsed.searchParams.has("event_name") && parsed.searchParams.get("event_name") !== "RentResource") ||
+      (parsed.searchParams.has("only_confirmed") && parsed.searchParams.get("only_confirmed") !== "true")
+    ) {
+      throw new Error("Invalid eventCursor: URL must preserve event_name=RentResource and only_confirmed=true");
     }
     const fp = parsed.searchParams.get("fingerprint")?.trim();
     if (fp) {
@@ -1203,12 +1222,11 @@ export async function getUserRentalOrders(
 
       // Self-rentals (renter === receiver === address) can only be safely deduplicated and merged into receiverOrders
       // when BOTH backend lists fit on page 0 AND the merged receiver list STILL fits within pageSize.
-      // Merging page-by-page across multi-page queries would duplicate/miss self-rentals, and merging when
-      // receiverOrders.length + uniqueSelfRentals.length > pageSize would overflow pageSize or misreport a
-      // multi-page merged list as a single complete page.
+      // When parsedApiTotal === 0, zero renter orders exist at all so no self-rental can exist on any page.
+      const noPossibleSelfRentals = parsedApiTotal === 0;
       const bothBackendListsSinglePage = page === 0 && !hasMoreRenterRaw && !hasMoreReceiverRaw;
       let resolvedReceiverOrders = receiverOrders;
-      let selfRentalsMerged = false;
+      let selfRentalsMerged = noPossibleSelfRentals;
       let singlePageComplete = bothBackendListsSinglePage;
       let omittedSelfRentalsCount = 0;
       let mergedReceiverTotal: number | null = null;
@@ -1256,15 +1274,25 @@ export async function getUserRentalOrders(
           : page === 0 && renterOrders.length < pageSize
             ? renterOrders.length
             : null;
+      const effectiveBackendReceiverTotal =
+        parsedApiReceiverTotal !== null
+          ? receiverOrders.length > 0
+            ? Math.max(parsedApiReceiverTotal, page * pageSize + receiverOrders.length)
+            : parsedApiReceiverTotal
+          : page === 0 && receiverOrders.length < pageSize
+            ? receiverOrders.length
+            : null;
+      // Report a numeric combined `receiverTotal` ONLY when self-rentals are provably accounted for
+      // (either complete single-page merge within pageSize, or parsedApiTotal === 0 so no self-rental exists).
+      // Otherwise report `receiverTotal: null` alongside stable `backendReceiverTotal` so paginating the same
+      // batch never shrinks `receiverTotal` from a merged count (e.g. 2) down to an unmerged backend count (e.g. 1).
       const effectiveReceiverTotal =
-        mergedReceiverTotal !== null && type !== "renter"
-          ? mergedReceiverTotal
-          : parsedApiReceiverTotal !== null
-            ? receiverOrders.length > 0
-              ? Math.max(parsedApiReceiverTotal, page * pageSize + receiverOrders.length)
-              : parsedApiReceiverTotal
-            : page === 0 && receiverOrders.length < pageSize
-              ? receiverOrders.length
+        type === "renter"
+          ? 0
+          : noPossibleSelfRentals
+            ? effectiveBackendReceiverTotal
+            : selfRentalsMerged
+              ? mergedReceiverTotal
               : null;
 
       const hasMore =
@@ -1282,8 +1310,8 @@ export async function getUserRentalOrders(
 
       const selfRentalWarning =
         mergeOverflowWarning ||
-        (type !== "renter" && !bothBackendListsSinglePage
-          ? "Multi-page backend response: receiverOrders reflects backend receiverOrders only without cross-page self-rental merging (to prevent cross-page duplication or omission). Query type='renter' or get_energy_rent_info(address, address) to verify any self-rental."
+        (type !== "renter" && !selfRentalsMerged
+          ? "Multi-page backend response: receiverOrders reflects backend receiverOrders only without cross-page self-rental merging (to prevent cross-page duplication or omission), so combined receiverTotal is null (see backendReceiverTotal for the unmerged backend index count). Query type='renter' or get_energy_rent_info(address, address) to verify any self-rental."
           : undefined);
 
       if (type === "renter") {
@@ -1305,6 +1333,8 @@ export async function getUserRentalOrders(
         return {
           total: 0,
           receiverTotal: effectiveReceiverTotal,
+          backendReceiverTotal: effectiveBackendReceiverTotal,
+          ...(omittedSelfRentalsCount > 0 && mergedReceiverTotal !== null ? { mergedReceiverTotal } : {}),
           orders: [],
           receiverOrders: resolvedReceiverOrders,
           source: "backend-api" as const,
@@ -1323,6 +1353,8 @@ export async function getUserRentalOrders(
       return {
         total: effectiveTotal,
         receiverTotal: effectiveReceiverTotal,
+        backendReceiverTotal: effectiveBackendReceiverTotal,
+        ...(omittedSelfRentalsCount > 0 && mergedReceiverTotal !== null ? { mergedReceiverTotal } : {}),
         orders: renterOrders,
         receiverOrders: resolvedReceiverOrders,
         source: "backend-api" as const,
@@ -1743,7 +1775,7 @@ export async function rentEnergy(
   // Enforce user-confirmed prepayment cap BEFORE signing/broadcasting so rate drift cannot silently overcharge.
   if (options.maxPrepaymentTrx !== undefined) {
     const maxPrepaymentSun = BigInt(
-      Math.floor(Math.round(options.maxPrepaymentTrx * TRX_PRECISION * 10) / 10),
+      Math.floor(Math.round(options.maxPrepaymentTrx * TRX_PRECISION * 1e4) / 1e4),
     );
     if (prepaymentSun > maxPrepaymentSun) {
       throw new Error(
@@ -1777,12 +1809,12 @@ export async function rentEnergy(
     gasEstimateSource = "nile-conservative-buffer";
   } else {
     const resourceCheck = await checkResourceSufficiency(walletAddress, RENT_ENERGY_ESTIMATE, RENT_BANDWIDTH_ESTIMATE, network);
-    const parsedGas =
-      Number(resourceCheck.energyBurnTRX) + Number(resourceCheck.bandwidthBurnTRX);
-    if (!Number.isFinite(parsedGas) || parsedGas < 0) {
+    const energyBurn = parseFiniteNonNegative(resourceCheck?.energyBurnTRX);
+    const bandwidthBurn = parseFiniteNonNegative(resourceCheck?.bandwidthBurnTRX);
+    if (energyBurn === null || bandwidthBurn === null) {
       throw new Error("Failed to estimate energy rental transaction gas cost");
     }
-    gasTrx = parsedGas;
+    gasTrx = energyBurn + bandwidthBurn;
   }
 
   const totalNeeded = requiredPrepaymentTrx + gasTrx;
@@ -1922,16 +1954,21 @@ export async function returnEnergyRental(
     logEnergyRentalFallback(`Could not fetch ReturnResource receipt for ${txId}: ${receiptLookupError}`);
   }
 
-  // Verify receipt tx ID when provided by the node
+  // Verify receipt tx ID when provided by the node; treat a mismatched receipt as untrusted/unconfirmed
+  // rather than throwing after broadcast so callers retain txId and do not blindly retry.
   if (txInfo && typeof txInfo.id === "string" && txInfo.id.trim()) {
     const receiptTxId = txInfo.id.trim().replace(/^0x/i, "").toLowerCase();
     const expectedTxId = txId.trim().replace(/^0x/i, "").toLowerCase();
     if (receiptTxId !== expectedTxId) {
-      throw new Error(`Return energy rental receipt ID mismatch: expected ${txId}, got ${txInfo.id}`);
+      logEnergyRentalFallback(`ReturnResource receipt ID mismatch: expected ${txId}, got ${txInfo.id}; ignoring mismatched receipt.`);
+      txInfo = null;
     }
   }
 
-  // Fail loudly if the receipt explicitly reports an on-chain execution failure (REVERT, OUT_OF_ENERGY, FAILED, etc.)
+  // Fail loudly if the receipt explicitly reports an on-chain execution failure (REVERT, OUT_OF_ENERGY, FAILED, etc.).
+  // NOTE: TRON's official gettransactioninfobyid API uses top-level `result: "SUCESS"` (single C, TransactionInfo.code=0)
+  // while contract receipt fields (`receipt.result`, `ret[].contractRet`) use `"SUCCESS"`.
+  const isTopLevelSuccess = (v: unknown): boolean => v === "SUCESS" || v === "SUCCESS" || v === true;
   if (txInfo) {
     const receiptResult = txInfo.receipt?.result;
     const topLevelResult = txInfo.result;
@@ -1941,7 +1978,7 @@ export async function returnEnergyRental(
     const contractRet = failedRetEntry?.contractRet ?? txInfo.ret?.[0]?.contractRet;
     const explicitFailure =
       (typeof receiptResult === "string" && receiptResult !== "SUCCESS") ||
-      (typeof topLevelResult === "string" && topLevelResult !== "SUCCESS") ||
+      (typeof topLevelResult === "string" && !isTopLevelSuccess(topLevelResult)) ||
       topLevelResult === false ||
       Boolean(failedRetEntry);
 
@@ -1949,7 +1986,7 @@ export async function returnEnergyRental(
       const statusLabel =
         (typeof receiptResult === "string" && receiptResult !== "SUCCESS" ? receiptResult : undefined) ||
         (typeof contractRet === "string" && contractRet !== "SUCCESS" ? contractRet : undefined) ||
-        (typeof topLevelResult === "string" && topLevelResult !== "SUCCESS" ? topLevelResult : undefined) ||
+        (typeof topLevelResult === "string" && !isTopLevelSuccess(topLevelResult) ? topLevelResult : undefined) ||
         "FAILED";
       const decodedReason =
         typeof txInfo.resMessage === "string" && /^[0-9a-fA-F]+$/.test(txInfo.resMessage) && txInfo.resMessage.length > 0

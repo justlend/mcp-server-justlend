@@ -1020,7 +1020,7 @@ describe("Energy Rental Tools", () => {
     expect(services.getEnergyRentalParams).toHaveBeenCalledWith("mainnet");
   });
 
-  it("calculate_energy_rental_price should return cost estimate", async () => {
+  it("calculate_energy_rental_price should return cost estimate (and omit executable rentEnergyParams when receiverAddress is omitted)", async () => {
     const result = await callTool("calculate_energy_rental_price", {
       energyAmount: 300000,
       durationHours: 168,
@@ -1030,8 +1030,38 @@ describe("Energy Rental Tools", () => {
     expect(output.totalPrepayment).toBe(850);
     expect(output.securityDeposit).toBe(200);
     expect(output.durationHours).toBe(168);
+    expect(output.isRenewal).toBeNull();
+    expect(output.receiverChecked).toBe(false);
+    expect(output.rentEnergyParams).toBeNull();
     expect(output.summary).toContain("300000 energy");
+    expect(output.summary).toMatch(/receiverAddress was omitted/i);
     expect(services.calculateRentalPrice).toHaveBeenCalledWith(300000, 604800, "mainnet");
+
+    // When receiverAddress IS provided and no active rental exists, return complete executable rentEnergyParams
+    vi.mocked(services.getRentInfo).mockResolvedValueOnce({
+      securityDeposit: 0,
+      rentBalance: 0,
+      hasActiveRental: false,
+      liquidatable: false,
+      status: "inactive",
+      source: "on-chain",
+    } as any);
+    const verifiedNew = await callTool("calculate_energy_rental_price", {
+      energyAmount: 300000,
+      durationHours: 168,
+      receiverAddress: "TReceiver123",
+    });
+    const verifiedOutput = getToolOutput(verifiedNew);
+    expect(verifiedOutput.isRenewal).toBe(false);
+    expect(verifiedOutput.receiverChecked).toBe(true);
+    expect(verifiedOutput.rentEnergyParams).toEqual({
+      receiverAddress: "TReceiver123",
+      energyAmount: 300000,
+      durationHours: 168,
+      maxPrepaymentTrx: 850,
+      expectedIsRenewal: false,
+      network: "mainnet",
+    });
   });
 
   it("get_energy_rental_rate should return rate info", async () => {

@@ -172,6 +172,22 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     expect(mainnetFallback.isPartial).toBe(true);
     expect(mainnetFallback.exchangeRate).toBeNull();
     expect(mainnetFallback.totalSupply).toBeNull();
+
+    // Malformed array/object/hex numeric values (Number([])===0, Number([30])===30, Number("0x1e")===30) MUST be rejected
+    for (const badPayload of [
+      { energyStakePerTrx: [30], exchangeRate: [1e18], trxPrice: [] },
+      { energyStakePerTrx: "0x1e", exchangeRate: "1000000000000000000", trxPrice: "0.25" },
+      { energyStakePerTrx: { valueOf: () => 30 }, exchangeRate: 1e18 },
+    ]) {
+      globalThis.fetch = vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ code: 0, data: badPayload }),
+      })) as any;
+      const rejected = await getEnergyRentalDashboard("mainnet");
+      expect(rejected.source).toBe("on-chain-resources");
+      expect(rejected.isFallback).toBe(true);
+      expect(rejected.trxPrice).toBeNull();
+    }
   });
 
   it("getEnergyRentalParams throws instead of returning hardcoded defaults when RPC fails or returns result.result=false / REVERT", async () => {
@@ -370,17 +386,25 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     expect(res.usageRental).toBeNull();
     expect(res.unknownFields).toContain("estimatedRefundTrx");
 
-    // Null securityDeposit/rentRemain must NOT coerce to 0 via Number(null)
-    globalThis.fetch = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({
-        code: 0,
-        data: { securityDeposit: null, rentRemain: null },
-      }),
-    })) as any;
-    const nullResp = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet");
-    expect(nullResp.source).toBe("on-chain-upper-bound");
-    expect(nullResp.estimatedRefundTrx).toBeNull();
+    // Null / array / object / hex securityDeposit/rentRemain MUST NOT coerce to 0 via Number([])===0 or Number(null)===0
+    for (const badReturnData of [
+      { securityDeposit: null, rentRemain: null },
+      { securityDeposit: [], rentRemain: [] },
+      { securityDeposit: [""], rentRemain: [0] },
+      { securityDeposit: "0x0", rentRemain: "0x0" },
+    ]) {
+      globalThis.fetch = vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: badReturnData,
+        }),
+      })) as any;
+      const badResp = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet");
+      expect(badResp.source).toBe("on-chain-upper-bound");
+      expect(badResp.estimatedRefundTrx).toBeNull();
+      expect(badResp.isEstimateComplete).toBe(false);
+    }
 
     // Partial backend return-info response marks missing breakdown fields null and isEstimateComplete=false
     globalThis.fetch = vi.fn(async () => ({
@@ -508,9 +532,11 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
       expect(unverified.refundedDeposit).toBeNull();
     }
 
-    // 6. Full valid identity (market address + 3 valid ABI-padded topics + 7-word data with resourceType=1) confirms amounts
+    // 6. Full valid identity with TRON's official top-level `result: "SUCESS"` (single C) + `receipt.result: "SUCCESS"`
+    //    MUST succeed and confirm amounts (never throw on official TRON `SUCESS` code)
     mockWaitForTransaction.mockResolvedValue({
       id: "tx_return_identity",
+      result: "SUCESS",
       receipt: { result: "SUCCESS" },
       log: [
         {
@@ -526,6 +552,36 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     expect(verified.returnedTrxAmount).toBe(5000);
     expect(verified.usageRental).toBe(12);
     expect(verified.refundedDeposit).toBe(138);
+
+    // 7. Top-level `result: "SUCESS"` with `receipt.result: "REVERT"` MUST still throw
+    mockWaitForTransaction.mockResolvedValue({
+      id: "tx_return_identity",
+      result: "SUCESS",
+      receipt: { result: "REVERT" },
+      log: [],
+    });
+    await expect(returnEnergyRental(RECEIVER, "renter", "mainnet")).rejects.toThrow(
+      /failed on-chain \(REVERT\)/,
+    );
+
+    // 8. Mismatched receipt tx ID is ignored (returns unconfirmed while preserving submitted txId)
+    mockWaitForTransaction.mockResolvedValue({
+      id: "tx_completely_different",
+      result: "SUCESS",
+      receipt: { result: "SUCCESS" },
+      log: [
+        {
+          address: marketHex,
+          topics: [returnTopic, padTopicAddr(renterHex), padTopicAddr(receiverHex)],
+          data: validReturnData,
+        },
+      ],
+    });
+    const mismatchedId = await returnEnergyRental(RECEIVER, "renter", "mainnet");
+    expect(mismatchedId.txId).toBe("tx_return_identity");
+    expect(mismatchedId.receiptParsed).toBe(false);
+    expect(mismatchedId.confirmationStatus).toBe("unconfirmed");
+    expect(mismatchedId.returnedTrxAmount).toBeNull();
   });
 });
 
@@ -835,26 +891,57 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
   it("merges self-rentals into receiverOrders only on complete single-page responses to prevent cross-page duplication or omission", async () => {
     mockGetTronWeb.mockReturnValue(makeTronWeb(() => pad3Words(0, 0, 0)));
 
-    // Single-page complete: merges unique self-rental cleanly
-    globalThis.fetch = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({
-        code: 0,
-        data: {
-          total: 1,
-          receiverTotal: 1,
-          orders: [{ renter: RENTER, receiver: RENTER }],
-          receiverOrders: [{ renter: OTHER, receiver: RENTER }],
-        },
-      }),
-    })) as any;
+    // Single-page complete: merges unique self-rental cleanly on page 0;
+    // flipping to page 1 of the exact same batch reports receiverTotal=null (never shrinks from 2 to 1)
+    // alongside stable backendReceiverTotal=1 on both pages.
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      const isPage1 = u.includes("page=1");
+      return {
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: {
+            total: 1,
+            receiverTotal: 1,
+            orders: isPage1 ? [] : [{ renter: RENTER, receiver: RENTER }],
+            receiverOrders: isPage1 ? [] : [{ renter: OTHER, receiver: RENTER }],
+          },
+        }),
+      };
+    }) as any;
     const singlePage = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
     expect(singlePage.complete).toBe(true);
     expect((singlePage as any).selfRentalsMerged).toBe(true);
     expect(singlePage.receiverOrders).toHaveLength(2);
     expect(singlePage.receiverTotal).toBe(2);
+    expect((singlePage as any).backendReceiverTotal).toBe(1);
+
+    const sameBatchPage1 = await getUserRentalOrders(RENTER, "receiver", 1, 10, "mainnet");
+    expect(sameBatchPage1.complete).toBe(false);
+    expect((sameBatchPage1 as any).selfRentalsMerged).toBe(false);
+    expect(sameBatchPage1.receiverOrders).toHaveLength(0);
+    expect(sameBatchPage1.receiverTotal).toBeNull();
+    expect((sameBatchPage1 as any).backendReceiverTotal).toBe(1);
+
+    // Same 1+1 batch with pageSize=1 (merged overflows pageSize): both page 0 and page 1 keep receiverTotal=null
+    // and stable backendReceiverTotal=1 (page 0 exposes mergedReceiverTotal=2 and omittedSelfRentalsCount=1)
+    const overflowPage0 = await getUserRentalOrders(RENTER, "receiver", 0, 1, "mainnet");
+    expect(overflowPage0.receiverOrders).toHaveLength(1);
+    expect(overflowPage0.receiverTotal).toBeNull();
+    expect((overflowPage0 as any).backendReceiverTotal).toBe(1);
+    expect((overflowPage0 as any).mergedReceiverTotal).toBe(2);
+    expect((overflowPage0 as any).omittedSelfRentalsCount).toBe(1);
+    expect(overflowPage0.complete).toBe(false);
+
+    const overflowPage1 = await getUserRentalOrders(RENTER, "receiver", 1, 1, "mainnet");
+    expect(overflowPage1.receiverOrders).toHaveLength(0);
+    expect(overflowPage1.receiverTotal).toBeNull();
+    expect((overflowPage1 as any).backendReceiverTotal).toBe(1);
+    expect(overflowPage1.complete).toBe(false);
 
     // Multi-page: does NOT splice page-0 self-rental into receiverOrders (prevents cross-page duplication)
+    // and keeps combined receiverTotal=null alongside stable backendReceiverTotal=15
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
       json: async () => ({
@@ -875,8 +962,39 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect((multiPage as any).hasMore).toBe(true);
     expect((multiPage as any).selfRentalsMerged).toBe(false);
     expect(multiPage.receiverOrders).toHaveLength(10);
-    expect(multiPage.receiverTotal).toBe(15);
+    expect(multiPage.receiverTotal).toBeNull();
+    expect((multiPage as any).backendReceiverTotal).toBe(15);
     expect((multiPage as any).warning).toMatch(/self-rental/i);
+
+    // Multi-page receiverOrders with total=0 renter orders: no self-rental can exist, so receiverTotal stays exact (15) across pages
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const isPage1 = String(url).includes("page=1");
+      return {
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: {
+            total: 0,
+            receiverTotal: 15,
+            orders: [],
+            receiverOrders: Array.from({ length: isPage1 ? 5 : 10 }, (_, i) => ({
+              renter: `${OTHER}_${isPage1 ? i + 10 : i}`,
+              receiver: RENTER,
+            })),
+          },
+        }),
+      };
+    }) as any;
+    const zeroRenterPage0 = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
+    expect(zeroRenterPage0.receiverTotal).toBe(15);
+    expect((zeroRenterPage0 as any).backendReceiverTotal).toBe(15);
+    expect((zeroRenterPage0 as any).selfRentalsMerged).toBe(true);
+    expect((zeroRenterPage0 as any).hasMore).toBe(true);
+    expect((zeroRenterPage0 as any).warning).toBeUndefined();
+    const zeroRenterPage1 = await getUserRentalOrders(RENTER, "receiver", 1, 10, "mainnet");
+    expect(zeroRenterPage1.receiverTotal).toBe(15);
+    expect((zeroRenterPage1 as any).backendReceiverTotal).toBe(15);
+    expect((zeroRenterPage1 as any).hasMore).toBe(false);
 
     // Multi-page orders + small receiverOrders: does NOT falsely claim complete=true (self-rental could be on orders page 1)
     globalThis.fetch = vi.fn(async () => ({
@@ -899,6 +1017,8 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect((multiOrdersSmallReceiver as any).hasMore).toBe(false);
     expect((multiOrdersSmallReceiver as any).selfRentalsMerged).toBe(false);
     expect(multiOrdersSmallReceiver.receiverOrders).toHaveLength(2);
+    expect(multiOrdersSmallReceiver.receiverTotal).toBeNull();
+    expect((multiOrdersSmallReceiver as any).backendReceiverTotal).toBe(2);
     expect((multiOrdersSmallReceiver as any).warning).toMatch(/self-rental/i);
 
     // Single-page indexes that EXCEED pageSize after merging (10 receiver orders + 1 unique self-rental = 11 > pageSize 10):
@@ -920,7 +1040,9 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     })) as any;
     const mergedOverflow = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
     expect(mergedOverflow.receiverOrders).toHaveLength(10);
-    expect(mergedOverflow.receiverTotal).toBe(11);
+    expect(mergedOverflow.receiverTotal).toBeNull();
+    expect((mergedOverflow as any).backendReceiverTotal).toBe(10);
+    expect((mergedOverflow as any).mergedReceiverTotal).toBe(11);
     expect(mergedOverflow.complete).toBe(false);
     expect(mergedOverflow.completeness).toBe("incomplete");
     expect((mergedOverflow as any).hasMore).toBe(false);
@@ -972,6 +1094,12 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
 
     await expect(
       getUserRentalOrders(RENTER, "all", 0, 10, "mainnet", { cursor: "https://evil.example/events" }),
+    ).rejects.toThrow(/Invalid eventCursor/);
+
+    await expect(
+      getUserRentalOrders(RENTER, "all", 0, 10, "mainnet", {
+        cursor: "https://api.trongrid.io/v1/contracts/TU2MJ5Veik1LRAgjeSzEdvmDYx7mefJZvd/events?event_name=OtherEvent&fingerprint=fp_bad",
+      }),
     ).rejects.toThrow(/Invalid eventCursor/);
 
     globalThis.fetch = vi.fn(async () => {
