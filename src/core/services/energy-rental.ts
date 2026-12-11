@@ -35,6 +35,33 @@ function isNileNetwork(network: string): boolean {
   return n === "nile" || n === "testnet";
 }
 
+function parseFiniteNonNegative(value: unknown): number | null {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
+
+function parseFinitePositive(value: unknown): number | null {
+  const num = parseFiniteNonNegative(value);
+  return num !== null && num > 0 ? num : null;
+}
+
+/**
+ * Convert a TRX prepayment float to integer SUN (ceil) matching rentEnergy's callValue rounding.
+ */
+export function computePrepaymentSun(prepaymentTrx: number): bigint {
+  if (!Number.isFinite(prepaymentTrx) || prepaymentTrx < 0) {
+    throw new Error("Prepayment amount must be a finite non-negative number");
+  }
+  return BigInt(Math.ceil(Math.round(prepaymentTrx * TRX_PRECISION * 10) / 10));
+}
+
+export interface RentEnergyOptions {
+  maxPrepaymentTrx?: number;
+}
+
 export interface EventScanOptions {
   cursor?: string;
   maxPages?: number;
@@ -125,34 +152,39 @@ export async function getEnergyRentalDashboard(network = "mainnet") {
       const json = await resp.json();
       if (json && json.code === 0 && json.data && typeof json.data === "object") {
         const data = json.data;
-        const exchangeRateNum = Number(data.exchangeRate);
-        const energyStakePerTrxNum = Number(data.energyStakePerTrx);
-        if (
-          Number.isFinite(energyStakePerTrxNum) &&
-          energyStakePerTrxNum > 0 &&
-          Number.isFinite(exchangeRateNum) &&
-          exchangeRateNum > 0
-        ) {
+        const exchangeRateNum = parseFinitePositive(data.exchangeRate);
+        const energyStakePerTrxNum = parseFinitePositive(data.energyStakePerTrx);
+        if (energyStakePerTrxNum !== null && exchangeRateNum !== null) {
+          const unknownFields: string[] = [];
+          const readField = (key: string) => {
+            const raw = data[key];
+            if (parseFiniteNonNegative(raw) === null) {
+              unknownFields.push(key);
+              return null;
+            }
+            return raw;
+          };
+
           return {
-            trxPrice: data.trxPrice,
+            trxPrice: readField("trxPrice"),
             exchangeRate: data.exchangeRate,
-            totalApy: data.totalApy,
-            voteApy: data.voteApy,
-            totalSupply: data.totalSupply,
-            totalUnfreezable: data.totalUnfreezable,
-            unfreezeDelayDays: data.unfreezeDelayDays,
+            totalApy: readField("totalApy"),
+            voteApy: readField("voteApy"),
+            totalSupply: readField("totalSupply"),
+            totalUnfreezable: readField("totalUnfreezable"),
+            unfreezeDelayDays: readField("unfreezeDelayDays"),
             energyStakePerTrx: data.energyStakePerTrx,
-            energyBurnPerTrx: data.energyBurnPerTrx,
-            jstAmountRewardRentPerTrx: data.jstAmountRewardRentPerTrx,
-            jstPrice: data.jstPrice,
-            energyLimit: data.energyLimit,
-            energyUsed: data.energyUsed,
+            energyBurnPerTrx: readField("energyBurnPerTrx"),
+            jstAmountRewardRentPerTrx: readField("jstAmountRewardRentPerTrx"),
+            jstPrice: readField("jstPrice"),
+            energyLimit: readField("energyLimit"),
+            energyUsed: readField("energyUsed"),
             sTrx1Trx: (1e18 / exchangeRateNum).toFixed(6),
             trx1sTrx: (exchangeRateNum / 1e18).toFixed(6),
             source: "backend-api" as const,
             isFallback: false,
-            isPartial: false,
-            unknownFields: [] as string[],
+            isPartial: unknownFields.length > 0,
+            unknownFields,
           };
         }
       }
@@ -348,6 +380,11 @@ export async function getEnergyRentalParams(network = "mainnet"): Promise<Energy
       );
     }
 
+    const rentPausedWord = decodeUint256(rentPausedHex);
+    if (rentPausedWord !== 0n && rentPausedWord !== 1n) {
+      throw new Error(`Invalid boolean encoding for rentPaused on ${network}`);
+    }
+
     return {
       liquidateThreshold: Number(decodeUint256(liquidateThresholdHex)),
       feeRatio: Number(decodeUint256(feeRatioHex)) / TOKEN_PRECISION,
@@ -355,7 +392,7 @@ export async function getEnergyRentalParams(network = "mainnet"): Promise<Energy
       totalDelegated: Number(decodeUint256(totalDelegatedHex)) / TRX_PRECISION,
       totalFrozen: Number(decodeUint256(totalFrozenHex)) / TRX_PRECISION,
       maxRentable: Number(decodeUint256(maxRentableHex)) / TRX_PRECISION,
-      rentPaused: decodeUint256(rentPausedHex) !== 0n,
+      rentPaused: rentPausedWord === 1n,
       usageChargeRatio: Number(decodeUint256(usageChargeHex)) / TOKEN_PRECISION,
       source: "on-chain",
       hasFallbackDefaults: false,
@@ -451,6 +488,8 @@ export interface RentalPriceEstimate {
   rate: number;
   fee: number;
   totalPrepayment: number;
+  prepaymentSun: string;
+  quotedPrepaymentTrx: number;
   securityDeposit: number;
   dailyRentalCost: number;
   sources: RentalPriceSources;
@@ -518,6 +557,8 @@ export async function calculateRentalPrice(
   const securityDeposit = unUsageChargeRent + fee;
 
   const dailyRentalCost = trxAmount * rate * 86400;
+  const prepaymentSun = computePrepaymentSun(totalPrepayment);
+  const quotedPrepaymentTrx = Number(prepaymentSun) / TRX_PRECISION;
 
   return {
     energyAmount,
@@ -527,6 +568,8 @@ export async function calculateRentalPrice(
     rate,
     fee,
     totalPrepayment,
+    prepaymentSun: prepaymentSun.toString(),
+    quotedPrepaymentTrx,
     securityDeposit,
     dailyRentalCost,
     sources: {
@@ -553,6 +596,12 @@ export async function calculateRenewalPrice(
 ): Promise<RenewalPriceEstimate> {
   if (!Number.isFinite(energyAmount) || energyAmount < 0) {
     throw new Error("energyAmount must be a non-negative finite number");
+  }
+  if (!Number.isFinite(existingTrxAmount) || existingTrxAmount < 0) {
+    throw new Error("existingTrxAmount must be a non-negative finite number");
+  }
+  if (!Number.isFinite(existingSecurityDeposit) || existingSecurityDeposit < 0) {
+    throw new Error("existingSecurityDeposit must be a non-negative finite number");
   }
   if (!Number.isFinite(existingRemainingSeconds) || existingRemainingSeconds < 0) {
     throw new Error("existingRemainingSeconds must be a non-negative finite number");
@@ -605,6 +654,8 @@ export async function calculateRenewalPrice(
   const securityDeposit = unUsageChargeRent + fee;
 
   const dailyRentalCost = totalTrxAmount * rate * 86400;
+  const prepaymentSun = computePrepaymentSun(renewalPrepayment);
+  const quotedPrepaymentTrx = Number(prepaymentSun) / TRX_PRECISION;
 
   return {
     energyAmount,
@@ -614,6 +665,8 @@ export async function calculateRenewalPrice(
     rate,
     fee,
     totalPrepayment: renewalPrepayment,
+    prepaymentSun: prepaymentSun.toString(),
+    quotedPrepaymentTrx,
     securityDeposit,
     dailyRentalCost,
     existingTrxAmount,
@@ -780,6 +833,7 @@ export async function getOrdersFromContractEvents(
   while (currentUrl) {
     if (seenUrls.has(currentUrl)) {
       scanError = "TronGrid event pagination returned a repeated cursor";
+      nextCursor = null;
       break;
     }
     if (pagesScanned >= maxPages) {
@@ -788,7 +842,10 @@ export async function getOrdersFromContractEvents(
     seenUrls.add(currentUrl);
 
     try {
-      const resp = await fetchWithTimeout(currentUrl);
+      const apiKey = !isNileNetwork(network) ? process.env.TRONGRID_API_KEY : undefined;
+      const resp = apiKey
+        ? await fetchWithTimeout(currentUrl, { headers: { "TRON-PRO-API-KEY": apiKey } })
+        : await fetchWithTimeout(currentUrl);
       if (resp && typeof resp.ok === "boolean" && !resp.ok) {
         throw new Error(`HTTP ${resp.status} from TronGrid events API`);
       }
@@ -924,6 +981,12 @@ export async function getUserRentalOrders(
   options: EventScanOptions = {},
 ) {
   validateTronAddress(address, "address");
+  if (!Number.isInteger(page) || page < 0) {
+    throw new Error("page must be a non-negative integer");
+  }
+  if (!Number.isInteger(pageSize) || pageSize <= 0) {
+    throw new Error("pageSize must be a positive integer");
+  }
 
   let apiError: string | undefined;
 
@@ -967,47 +1030,75 @@ export async function getUserRentalOrders(
       );
       const mergedReceiverOrders = [...receiverOrders, ...uniqueSelfRentals];
 
-      const rawApiTotal = Number(data.total);
-      const apiTotal = Number.isFinite(rawApiTotal) && rawApiTotal >= 0 ? rawApiTotal : renterOrders.length;
-      const rawApiReceiverTotal = Number(data.receiverTotal);
-      const apiReceiverTotal =
-        Number.isFinite(rawApiReceiverTotal) && rawApiReceiverTotal >= 0
-          ? rawApiReceiverTotal
-          : receiverOrders.length;
+      const parsedApiTotal = parseFiniteNonNegative(data.total);
+      const parsedApiReceiverTotal = parseFiniteNonNegative(data.receiverTotal);
+      const effectiveTotal =
+        parsedApiTotal !== null
+          ? Math.max(parsedApiTotal, renterOrders.length)
+          : renterOrders.length < pageSize
+            ? page * pageSize + renterOrders.length
+            : null;
+      const effectiveReceiverTotal =
+        parsedApiReceiverTotal !== null
+          ? Math.max(parsedApiReceiverTotal, mergedReceiverOrders.length)
+          : receiverOrders.length < pageSize
+            ? page * pageSize + mergedReceiverOrders.length
+            : null;
+
+      const hasMoreRenter =
+        type !== "receiver" &&
+        (effectiveTotal === null || (page + 1) * pageSize < effectiveTotal || renterOrders.length < effectiveTotal);
+      const hasMoreReceiver =
+        type !== "renter" &&
+        (effectiveReceiverTotal === null ||
+          (page + 1) * pageSize < effectiveReceiverTotal ||
+          mergedReceiverOrders.length < effectiveReceiverTotal);
+      const complete = page === 0 && !hasMoreRenter && !hasMoreReceiver;
+      const completeness: DataCompleteness = complete ? "complete" : "incomplete";
+      const hasMore = hasMoreRenter || hasMoreReceiver;
 
       if (type === "renter") {
         return {
-          total: Math.max(apiTotal, renterOrders.length),
+          total: effectiveTotal,
           receiverTotal: 0,
           orders: renterOrders,
           receiverOrders: [],
           source: "backend-api" as const,
-          complete: true,
-          completeness: "complete" as DataCompleteness,
+          complete,
+          completeness,
+          hasMore,
+          page,
+          pageSize,
           cursor: null,
         };
       }
       if (type === "receiver") {
         return {
           total: 0,
-          receiverTotal: Math.max(apiReceiverTotal, mergedReceiverOrders.length),
+          receiverTotal: effectiveReceiverTotal,
           orders: [],
           receiverOrders: mergedReceiverOrders,
           source: "backend-api" as const,
-          complete: true,
-          completeness: "complete" as DataCompleteness,
+          complete,
+          completeness,
+          hasMore,
+          page,
+          pageSize,
           cursor: null,
         };
       }
 
       return {
-        total: Math.max(apiTotal, renterOrders.length),
-        receiverTotal: Math.max(apiReceiverTotal, mergedReceiverOrders.length),
+        total: effectiveTotal,
+        receiverTotal: effectiveReceiverTotal,
         orders: renterOrders,
         receiverOrders: mergedReceiverOrders,
         source: "backend-api" as const,
-        complete: true,
-        completeness: "complete" as DataCompleteness,
+        complete,
+        completeness,
+        hasMore,
+        page,
+        pageSize,
         cursor: null,
       };
     } catch (error: any) {
@@ -1111,7 +1202,11 @@ export async function getRentInfo(
     }
 
     const securityDepositRaw = decodeUint256(rentInfoHex, 0);
-    const liquidatable = decodeUint256(rentInfoHex, 2) !== 0n;
+    const liquidatableWord = decodeUint256(rentInfoHex, 2);
+    if (liquidatableWord !== 0n && liquidatableWord !== 1n) {
+      throw new Error("On-chain getRentInfo returned invalid boolean encoding for liquidatable");
+    }
+    const liquidatable = liquidatableWord === 1n;
     const rentBalanceRaw = decodeUint256(rentalsHex, 0);
     const securityDeposit = Number(securityDepositRaw) / TRX_PRECISION;
     const rentBalance = Number(rentBalanceRaw) / TRX_PRECISION;
@@ -1170,9 +1265,9 @@ export async function resolveExistingRentalRemainingSeconds(
       const matchingOrder = orders.find(
         (o: any) => o.receiver === receiverAddress && o.renter === renterAddress,
       );
-      if (matchingOrder && matchingOrder.canRentSeconds !== undefined && matchingOrder.canRentSeconds !== null) {
-        const parsed = Number(matchingOrder.canRentSeconds);
-        if (Number.isFinite(parsed) && parsed >= 0) {
+      if (matchingOrder) {
+        const parsed = parseFiniteNonNegative(matchingOrder.canRentSeconds);
+        if (parsed !== null) {
           return { remainingSeconds: parsed, source: "backend-api" };
         }
       }
@@ -1190,12 +1285,15 @@ export async function resolveExistingRentalRemainingSeconds(
   const rate = rateInfo.effectiveRate;
   const currentFee = Math.max(params.minFee, existingRental.rentBalance * params.feeRatio);
 
+  // Exact algebraic inverse of the protocol prepayment formula:
+  //   securityDeposit - fee = rentBalance * rate * (remainingSeconds + 86400 + liquidateThreshold)
+  // Using 86400 (not 86400 * (1 - usageChargeRatio)) ensures a fresh 24h order resolves to 24h, not 36h.
   let remainingSeconds = 0;
-  const unUsageChargeRent = existingRental.securityDeposit - currentFee;
-  if (unUsageChargeRent > 0 && existingRental.rentBalance > 0 && rate > 0) {
+  const depositAboveFee = existingRental.securityDeposit - currentFee;
+  if (depositAboveFee > 0 && existingRental.rentBalance > 0 && rate > 0) {
     remainingSeconds =
-      (unUsageChargeRent / (existingRental.rentBalance * rate)) -
-      (86400 * (1 - params.usageChargeRatio)) -
+      (depositAboveFee / (existingRental.rentBalance * rate)) -
+      86400 -
       params.liquidateThreshold;
   }
   return {
@@ -1230,27 +1328,37 @@ export async function getReturnRentalInfo(
       const json = await apiResp.json();
       if (json && json.code === 0 && json.data && typeof json.data === "object") {
         const data = json.data;
-        const securityDeposit = Number(data.securityDeposit);
-        const rentRemain = Number(data.rentRemain);
-        if (
-          data.securityDeposit !== undefined &&
-          data.rentRemain !== undefined &&
-          Number.isFinite(securityDeposit) &&
-          Number.isFinite(rentRemain)
-        ) {
+        const securityDeposit = parseFiniteNonNegative(data.securityDeposit);
+        const rentRemain = parseFiniteNonNegative(data.rentRemain);
+        if (securityDeposit !== null && rentRemain !== null) {
+          const unknownFields: string[] = [];
+          const readScaledField = (key: string, scale = TRX_PRECISION): number | null => {
+            const parsed = parseFiniteNonNegative(data[key]);
+            if (parsed === null) {
+              unknownFields.push(key);
+              return null;
+            }
+            return parsed / scale;
+          };
+
+          const usageRental = readScaledField("usageRental");
+          const dailyRent = readScaledField("dailyRent");
+          const rentAmount = readScaledField("rentAmount");
+          const unrecoveredEnergyAmount = readScaledField("unrecoveredEnergyAmount", 1);
+
           return {
             hasActiveRental: onChainInfo.hasActiveRental,
             delegatedTrx: onChainInfo.rentBalance,
             securityDeposit: securityDeposit / TRX_PRECISION,
             rentRemain: rentRemain / TRX_PRECISION,
-            usageRental: Number(data.usageRental || 0) / TRX_PRECISION,
-            dailyRent: Number(data.dailyRent || 0) / TRX_PRECISION,
-            rentAmount: Number(data.rentAmount || 0) / TRX_PRECISION,
-            unrecoveredEnergyAmount: Number(data.unrecoveredEnergyAmount || 0),
+            usageRental,
+            dailyRent,
+            rentAmount,
+            unrecoveredEnergyAmount,
             estimatedRefundTrx: (securityDeposit + rentRemain) / TRX_PRECISION,
             source: "backend-api" as const,
-            isEstimateComplete: true,
-            unknownFields: [] as string[],
+            isEstimateComplete: unknownFields.length === 0,
+            unknownFields,
           };
         }
       }
@@ -1299,6 +1407,7 @@ export async function rentEnergy(
   energyAmount: number,
   durationSeconds: number | undefined,
   network = "mainnet",
+  options: RentEnergyOptions = {},
 ) {
   validateTronAddress(receiverAddress, "receiver address");
   if (!Number.isFinite(energyAmount) || energyAmount <= 0) {
@@ -1306,6 +1415,12 @@ export async function rentEnergy(
   }
   if (durationSeconds !== undefined && (!Number.isFinite(durationSeconds) || durationSeconds < 0)) {
     throw new Error("durationSeconds must be a non-negative number");
+  }
+  if (
+    options.maxPrepaymentTrx !== undefined &&
+    (!Number.isFinite(options.maxPrepaymentTrx) || options.maxPrepaymentTrx < 0)
+  ) {
+    throw new Error("maxPrepaymentTrx must be a finite non-negative number");
   }
 
   const tronWebForCheck = await getSigningClient(network);
@@ -1352,13 +1467,35 @@ export async function rentEnergy(
     priceEstimate = await calculateRentalPrice(energyAmount, durationSeconds, network);
   }
 
+  const stakeAmountSun = BigInt(Math.round(priceEstimate.trxAmount * TRX_PRECISION));
+  const prepaymentSun = computePrepaymentSun(priceEstimate.totalPrepayment);
+  const requiredPrepaymentTrx = Number(prepaymentSun) / TRX_PRECISION;
+
+  // Enforce user-confirmed prepayment cap BEFORE signing/broadcasting so rate drift cannot silently overcharge.
+  if (options.maxPrepaymentTrx !== undefined) {
+    const maxPrepaymentSun = BigInt(
+      Math.floor(Math.round(options.maxPrepaymentTrx * TRX_PRECISION * 10) / 10),
+    );
+    if (prepaymentSun > maxPrepaymentSun) {
+      throw new Error(
+        `Live required prepayment (${requiredPrepaymentTrx.toFixed(6)} TRX) exceeds confirmed maxPrepaymentTrx ` +
+        `(${options.maxPrepaymentTrx.toFixed(6)} TRX). Rates or existing order state changed since preview — ` +
+        `re-run calculate_energy_rental_price and obtain user re-confirmation before calling rent_energy.`,
+      );
+    }
+  }
+
   // Check TRX balance with dynamic gas estimation
   const balanceSun = await promiseWithTimeout(
     tronWebForCheck.trx.getBalance(walletAddress),
     undefined,
     "Timed out while loading renter TRX balance",
   );
-  const balanceTrx = Number(balanceSun) / TRX_PRECISION;
+  const parsedBalanceSun = parseFiniteNonNegative(balanceSun);
+  if (parsedBalanceSun === null) {
+    throw new Error("Failed to read renter TRX balance: unexpected response payload");
+  }
+  const balanceTrx = parsedBalanceSun / TRX_PRECISION;
 
   const RENT_ENERGY_ESTIMATE = 70000;
   const RENT_BANDWIDTH_ESTIMATE = 400;
@@ -1371,23 +1508,22 @@ export async function rentEnergy(
     gasEstimateSource = "nile-conservative-buffer";
   } else {
     const resourceCheck = await checkResourceSufficiency(walletAddress, RENT_ENERGY_ESTIMATE, RENT_BANDWIDTH_ESTIMATE, network);
-    gasTrx = parseFloat(resourceCheck.energyBurnTRX) + parseFloat(resourceCheck.bandwidthBurnTRX);
+    const parsedGas =
+      Number(resourceCheck.energyBurnTRX) + Number(resourceCheck.bandwidthBurnTRX);
+    if (!Number.isFinite(parsedGas) || parsedGas < 0) {
+      throw new Error("Failed to estimate energy rental transaction gas cost");
+    }
+    gasTrx = parsedGas;
   }
 
-  const totalNeeded = priceEstimate.totalPrepayment + gasTrx;
+  const totalNeeded = requiredPrepaymentTrx + gasTrx;
   if (balanceTrx < totalNeeded) {
     throw new Error(
-      `Insufficient TRX balance for energy rental. Need ~${totalNeeded.toFixed(2)} TRX (prepayment: ${priceEstimate.totalPrepayment.toFixed(2)} TRX + gas: ${gasTrx.toFixed(2)} TRX)`,
+      `Insufficient TRX balance for energy rental. Need ~${totalNeeded.toFixed(2)} TRX (prepayment: ${requiredPrepaymentTrx.toFixed(2)} TRX + gas: ${gasTrx.toFixed(2)} TRX)`,
     );
   }
 
   const addrs = getJustLendAddresses(network);
-  // Convert TRX floats to SUN BigInt safely: round to 6 decimal places first
-  // to eliminate floating-point artifacts before casting to BigInt.
-  // trxAmount is already an integer from Math.ceil(), but we round defensively.
-  // prepaymentSun uses Math.ceil to ensure we never underpay the contract.
-  const stakeAmountSun = BigInt(Math.round(priceEstimate.trxAmount * TRX_PRECISION));
-  const prepaymentSun = BigInt(Math.ceil(Math.round(priceEstimate.totalPrepayment * TRX_PRECISION * 10) / 10));
 
   const { txID: txId } = await safeSend({
     address: addrs.strx.market,
@@ -1404,6 +1540,9 @@ export async function rentEnergy(
     energyAmount: priceEstimate.energyAmount,
     trxAmount: priceEstimate.trxAmount,
     totalPrepayment: priceEstimate.totalPrepayment,
+    quotedPrepaymentTrx: requiredPrepaymentTrx,
+    prepaymentSun: prepaymentSun.toString(),
+    ...(options.maxPrepaymentTrx !== undefined ? { maxPrepaymentTrx: options.maxPrepaymentTrx } : {}),
     durationSeconds: priceEstimate.durationSeconds,
     totalDurationSeconds: priceEstimate.totalDurationSeconds,
     isRenewal,
@@ -1461,35 +1600,64 @@ export async function returnEnergyRental(
     feeLimit: DEFAULT_FEE_LIMIT,
   }, network);
 
+  let txInfo: any = null;
+  let receiptLookupError: string | undefined;
+  try {
+    txInfo = await waitForTransaction(txId, network);
+  } catch (error: any) {
+    receiptLookupError = error?.message || String(error);
+    logEnergyRentalFallback(`Could not fetch ReturnResource receipt for ${txId}: ${receiptLookupError}`);
+  }
+
+  // Fail loudly if the receipt explicitly reports an on-chain execution failure (REVERT, OUT_OF_ENERGY, FAILED, etc.)
+  if (txInfo) {
+    const receiptResult = txInfo.receipt?.result;
+    const topLevelResult = txInfo.result;
+    const contractRet = txInfo.ret?.[0]?.contractRet;
+    const explicitFailure =
+      (typeof receiptResult === "string" && receiptResult !== "SUCCESS") ||
+      topLevelResult === "FAILED" ||
+      (typeof contractRet === "string" && contractRet !== "SUCCESS");
+
+    if (explicitFailure) {
+      const statusLabel = receiptResult || contractRet || topLevelResult || "FAILED";
+      const decodedReason =
+        typeof txInfo.resMessage === "string" && /^[0-9a-fA-F]+$/.test(txInfo.resMessage) && txInfo.resMessage.length > 0
+          ? Buffer.from(txInfo.resMessage, "hex").toString("utf8")
+          : typeof txInfo.resMessage === "string"
+            ? txInfo.resMessage
+            : "";
+      throw new Error(
+        `Return energy rental transaction ${txId} failed on-chain (${statusLabel}` +
+        `${decodedReason ? `: ${decodedReason}` : ""}); no resources were returned.`,
+      );
+    }
+  }
+
   let receiptParsed = false;
-  let actualSubedAmount = rentInfo.rentBalance;
+  let actualSubedAmount: number | null = null;
   let actualSubedSecurityDeposit: number | null = null;
   let actualUsageRental: number | null = null;
 
-  try {
-    const txInfo = await waitForTransaction(txId, network);
-    if (txInfo.log && txInfo.log.length > 0) {
-      const RETURN_RESOURCE_TOPIC =
-        tronWeb.sha3(
-          "ReturnResource(address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256)",
-        )?.replace(/^0x/, "");
+  if (txInfo && Array.isArray(txInfo.log) && txInfo.log.length > 0) {
+    const RETURN_RESOURCE_TOPIC =
+      tronWeb.sha3(
+        "ReturnResource(address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256)",
+      )?.replace(/^0x/, "");
 
-      for (const log of txInfo.log) {
-        const topics = log.topics || [];
-        if (topics.length > 0 && topics[0] === RETURN_RESOURCE_TOPIC) {
-          const cleanData = String(log.data || "").replace(/^0x/i, "");
-          if (cleanData.length >= 256 && /^[0-9a-fA-F]+$/.test(cleanData)) {
-            actualSubedAmount = Number(BigInt("0x" + cleanData.slice(0, 64))) / TRX_PRECISION;
-            actualUsageRental = Number(BigInt("0x" + cleanData.slice(128, 192))) / TRX_PRECISION;
-            actualSubedSecurityDeposit = Number(BigInt("0x" + cleanData.slice(192, 256))) / TRX_PRECISION;
-            receiptParsed = true;
-            break;
-          }
+    for (const log of txInfo.log) {
+      const topics = log.topics || [];
+      if (topics.length > 0 && topics[0] === RETURN_RESOURCE_TOPIC) {
+        const cleanData = String(log.data || "").replace(/^0x/i, "");
+        if (cleanData.length >= 256 && /^[0-9a-fA-F]+$/.test(cleanData)) {
+          actualSubedAmount = Number(BigInt("0x" + cleanData.slice(0, 64))) / TRX_PRECISION;
+          actualUsageRental = Number(BigInt("0x" + cleanData.slice(128, 192))) / TRX_PRECISION;
+          actualSubedSecurityDeposit = Number(BigInt("0x" + cleanData.slice(192, 256))) / TRX_PRECISION;
+          receiptParsed = true;
+          break;
         }
       }
     }
-  } catch {
-    logEnergyRentalFallback(`Could not parse ReturnResource receipt for ${txId}; refund breakdown unknown.`);
   }
 
   return {
@@ -1500,11 +1668,17 @@ export async function returnEnergyRental(
     usageRental: actualUsageRental,
     refundedDeposit: actualSubedSecurityDeposit,
     receiptParsed,
+    confirmationStatus: receiptParsed
+      ? ("confirmed" as const)
+      : txInfo
+        ? ("confirmed-no-event-log" as const)
+        : ("unconfirmed" as const),
     ...(!receiptParsed
       ? {
+          requestedReturnTrxAmount: rentInfo.rentBalance,
           preTxSecurityDeposit: rentInfo.securityDeposit,
           warning:
-            "Transaction was submitted, but the ReturnResource event receipt could not be parsed; usageRental and refundedDeposit are unknown (null). Check transaction status on-chain before retrying.",
+            "Transaction was submitted, but the ReturnResource event receipt could not be verified; returnedTrxAmount, usageRental, and refundedDeposit are unknown (null). Verify on-chain transaction status via get_energy_rent_info before retrying.",
         }
       : {}),
   };

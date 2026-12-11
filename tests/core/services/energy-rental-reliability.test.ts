@@ -139,6 +139,23 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     expect(nileDash.unknownFields).toContain("exchangeRate");
     expect(nileDash.unknownFields).toContain("totalSupply");
 
+    // Mainnet partial backend API response marks missing/null fields in unknownFields with isPartial=true
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: { energyStakePerTrx: 30, exchangeRate: "1050000000000000000", trxPrice: null },
+      }),
+    })) as any;
+    const partialMainnet = await getEnergyRentalDashboard("mainnet");
+    expect(partialMainnet.source).toBe("backend-api");
+    expect(partialMainnet.isFallback).toBe(false);
+    expect(partialMainnet.isPartial).toBe(true);
+    expect(partialMainnet.trxPrice).toBeNull();
+    expect(partialMainnet.totalSupply).toBeNull();
+    expect(partialMainnet.unknownFields).toContain("trxPrice");
+    expect(partialMainnet.unknownFields).toContain("totalSupply");
+
     // Mainnet fallback when backend API fails behaves identically
     globalThis.fetch = vi.fn(async () => {
       throw new Error("dashboard API down");
@@ -346,9 +363,39 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     expect(res.estimatedRefundTrx).toBeNull();
     expect(res.usageRental).toBeNull();
     expect(res.unknownFields).toContain("estimatedRefundTrx");
+
+    // Null securityDeposit/rentRemain must NOT coerce to 0 via Number(null)
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: { securityDeposit: null, rentRemain: null },
+      }),
+    })) as any;
+    const nullResp = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet");
+    expect(nullResp.source).toBe("on-chain-upper-bound");
+    expect(nullResp.estimatedRefundTrx).toBeNull();
+
+    // Partial backend return-info response marks missing breakdown fields null and isEstimateComplete=false
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: { securityDeposit: 100_000_000, rentRemain: 50_000_000 },
+      }),
+    })) as any;
+    const partialQuit = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet");
+    expect(partialQuit.source).toBe("backend-api");
+    expect(partialQuit.estimatedRefundTrx).toBe(150);
+    expect(partialQuit.usageRental).toBeNull();
+    expect(partialQuit.dailyRent).toBeNull();
+    expect(partialQuit.isEstimateComplete).toBe(false);
+    expect(partialQuit.unknownFields).toEqual(
+      expect.arrayContaining(["usageRental", "dailyRent", "rentAmount", "unrecoveredEnergyAmount"]),
+    );
   });
 
-  it("returnEnergyRental marks receiptParsed=false and refund breakdown null when receipt parsing fails", async () => {
+  it("returnEnergyRental throws on explicit on-chain failure and sets returnedTrxAmount=null when receipt is unconfirmed", async () => {
     const tronWeb = makeTronWeb((selector) => {
       if (selector === "getRentInfo(address,address,uint256)") return pad3Words(150_000_000, 1, 0);
       if (selector === "rentals(address,address,uint256)") return pad3Words(5_000_000_000, 150_000_000, 1);
@@ -356,14 +403,41 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     });
     mockGetTronWeb.mockReturnValue(tronWeb);
     mockGetSigningClient.mockResolvedValue(tronWeb);
-    mockSafeSend.mockResolvedValue({ txID: "tx_return_123" });
+    mockSafeSend.mockResolvedValue({ txID: "tx_return_fail" });
+
+    // Explicit REVERT receipt MUST throw, never return a returnedTrxAmount
+    mockWaitForTransaction.mockResolvedValue({
+      id: "tx_return_fail",
+      receipt: { result: "REVERT" },
+      resMessage: Buffer.from("order already closed", "utf8").toString("hex"),
+      log: [],
+    });
+    await expect(returnEnergyRental(RECEIVER, "renter", "mainnet")).rejects.toThrow(
+      /failed on-chain \(REVERT: order already closed\)/,
+    );
+
+    // Top-level FAILED receipt MUST throw too
+    mockWaitForTransaction.mockResolvedValue({
+      id: "tx_return_fail",
+      result: "FAILED",
+      log: [],
+    });
+    await expect(returnEnergyRental(RECEIVER, "renter", "mainnet")).rejects.toThrow(
+      /failed on-chain \(FAILED\)/,
+    );
+
+    // Unconfirmed receipt timeout MUST NOT fabricate returnedTrxAmount = pre-tx rentBalance
+    mockSafeSend.mockResolvedValue({ txID: "tx_return_unconfirmed" });
     mockWaitForTransaction.mockRejectedValue(new Error("receipt timeout"));
 
     const res = await returnEnergyRental(RECEIVER, "renter", "mainnet");
-    expect(res.txId).toBe("tx_return_123");
+    expect(res.txId).toBe("tx_return_unconfirmed");
     expect(res.receiptParsed).toBe(false);
+    expect(res.confirmationStatus).toBe("unconfirmed");
+    expect(res.returnedTrxAmount).toBeNull();
     expect(res.usageRental).toBeNull();
     expect(res.refundedDeposit).toBeNull();
+    expect(res.requestedReturnTrxAmount).toBe(5000);
     expect(res.preTxSecurityDeposit).toBe(150);
   });
 });
@@ -451,6 +525,26 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(validEmpty.complete).toBe(true);
     expect(validEmpty.total).toBe(0);
     expect(calls).toHaveLength(1);
+
+    // Case 1b: paginated mainnet backend response with total > orders.length marks complete=false, hasMore=true
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          total: 25,
+          receiverTotal: 0,
+          orders: Array.from({ length: 10 }, (_, i) => ({ renter: RENTER, receiver: `${RECEIVER}_${i}` })),
+          receiverOrders: [],
+        },
+      }),
+    })) as any;
+    const pagedMainnet = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet");
+    expect(pagedMainnet.source).toBe("backend-api");
+    expect(pagedMainnet.total).toBe(25);
+    expect(pagedMainnet.complete).toBe(false);
+    expect(pagedMainnet.completeness).toBe("incomplete");
+    expect((pagedMainnet as any).hasMore).toBe(true);
 
     // Case 2: malformed backend response (missing orders arrays) falls back to event scan and preserves incomplete status (never overwrites with total=0)
     globalThis.fetch = vi.fn(async (url: any) => {
@@ -621,23 +715,23 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     expect(addOneDay.renewalPrepayment).toBeGreaterThan(keepOnly.renewalPrepayment);
   });
 
-  it("resolveExistingRentalRemainingSeconds queries _rentalRate(0, 1) on-chain and skips event scan on Nile", async () => {
+  it("resolveExistingRentalRemainingSeconds inverts the prepayment formula accurately (24h order resolves to 24h, not 36h) and queries _rentalRate(0, 1)", async () => {
     const rentalRateArgs: Array<string | number> = [];
     mockGetTronWeb.mockReturnValue(
       makeTronWeb((selector, _addr, params) => {
-        if (selector === "liquidateThreshold()") return padUint(0);
-        if (selector === "feeRatio()") return padUint(13_500_000_000_000_000n);
-        if (selector === "minFee()") return padUint(10_800_000);
+        if (selector === "liquidateThreshold()") return padUint(3600);
+        if (selector === "feeRatio()") return padUint(10_000_000_000_000_000n); // 0.01
+        if (selector === "minFee()") return padUint(20_000_000); // 20 TRX
         if (selector === "totalDelegatedOfType(uint256)") return padUint(100_000_000_000n);
         if (selector === "totalFrozenOfType(uint256)") return padUint(500_000_000_000n);
         if (selector === "maxRentableOfType(uint256)") return padUint(200_000_000_000n);
         if (selector === "rentPaused(uint256)") return padUint(0);
-        if (selector === "usageChargeRatio()") return padUint(135_000_000_000_000_000n);
+        if (selector === "usageChargeRatio()") return padUint(500_000_000_000_000_000n); // 0.5
         if (selector === "_rentalRate(uint256,uint256)") {
           if (params?.[0]) rentalRateArgs.push(params[0].value);
-          return padUint(1_000_000_000n);
+          return padUint(10_000_000_000n); // 1e-8
         }
-        if (selector === "_stableRate(uint256)") return padUint(1_000_000_000n);
+        if (selector === "_stableRate(uint256)") return padUint(10_000_000_000n); // 1e-8
         return null;
       }),
     );
@@ -647,19 +741,36 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     });
     globalThis.fetch = fetchSpy as any;
 
+    // Create a fresh 24-hour (86,400s) quote; on-chain securityDeposit equals totalPrepayment at creation.
+    const fresh24hQuote = await calculateRentalPrice(300000, 86400, "nile");
+    rentalRateArgs.length = 0;
+
     const resolved = await resolveExistingRentalRemainingSeconds(
       RENTER,
       RECEIVER,
-      { rentBalance: 10000, securityDeposit: 200 },
+      { rentBalance: fresh24hQuote.trxAmount, securityDeposit: fresh24hQuote.totalPrepayment },
       "nile",
     );
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(rentalRateArgs).toEqual(["0"]);
     expect(resolved.source).toBe("on-chain-estimate");
-    expect(resolved.remainingSeconds).toBeGreaterThan(0);
+    // Must invert back to exact 24 hours (86400s), NEVER 36 hours (129600s)
+    expect(resolved.remainingSeconds).toBe(86400);
+
+    // Zero-extension, zero-energy renewal on the fresh 24h order must cost 0 additional prepayment
+    const zeroRenewal = await calculateRenewalPrice(
+      0,
+      fresh24hQuote.trxAmount,
+      fresh24hQuote.totalPrepayment,
+      resolved.remainingSeconds,
+      0,
+      "nile",
+    );
+    expect(zeroRenewal.renewalPrepayment).toBeCloseTo(0, 6);
   });
 
-  it("rentEnergy reports additive durationSeconds alongside existingRemainingSeconds and totalDurationSeconds on renewal", async () => {
+  it("rentEnergy enforces confirmed maxPrepaymentTrx before signing when rates increase between preview and execution", async () => {
+    let activeRateMantissa = 20_000_000_000n; // 2e-8 initially
     const tronWeb = makeTronWeb((selector) => {
       if (selector === "getRentInfo(address,address,uint256)") return pad3Words(100_000_000, 1, 0);
       if (selector === "rentals(address,address,uint256)") return pad3Words(10_000_000_000, 100_000_000, 1);
@@ -671,8 +782,8 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
       if (selector === "maxRentableOfType(uint256)") return padUint(200_000_000_000n);
       if (selector === "rentPaused(uint256)") return padUint(0);
       if (selector === "usageChargeRatio()") return padUint(500_000_000_000_000_000n);
-      if (selector === "_rentalRate(uint256,uint256)") return padUint(20_000_000_000n);
-      if (selector === "_stableRate(uint256)") return padUint(30_000_000_000n);
+      if (selector === "_rentalRate(uint256,uint256)") return padUint(activeRateMantissa);
+      if (selector === "_stableRate(uint256)") return padUint(activeRateMantissa);
       return null;
     });
     mockGetTronWeb.mockReturnValue(tronWeb);
@@ -703,15 +814,30 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
       };
     }) as any;
 
-    const result = await rentEnergy(RECEIVER, 100000, 7200, "mainnet"); // +2h
+    // 1. Preview renewal at initial rate
+    const preview = await calculateRenewalPrice(100000, 10000, 100, 36000, 7200, "mainnet");
+    const confirmedCap = preview.quotedPrepaymentTrx;
+
+    // 2. Rate doubles between preview and execution -> MUST abort BEFORE safeSend
+    activeRateMantissa = 40_000_000_000n;
+    await expect(
+      rentEnergy(RECEIVER, 100000, 7200, "mainnet", { maxPrepaymentTrx: confirmedCap }),
+    ).rejects.toThrow(/exceeds confirmed maxPrepaymentTrx/);
+    expect(mockSafeSend).not.toHaveBeenCalled();
+
+    // 3. When rate is back within confirmed cap, execution proceeds and reports durations cleanly
+    activeRateMantissa = 20_000_000_000n;
+    const result = await rentEnergy(RECEIVER, 100000, 7200, "mainnet", { maxPrepaymentTrx: confirmedCap });
+    expect(mockSafeSend).toHaveBeenCalledTimes(1);
     expect(result.isRenewal).toBe(true);
     expect(result.existingRemainingSeconds).toBe(36000);
     expect(result.additionalDurationSeconds).toBe(7200);
     expect(result.durationSeconds).toBe(7200);
     expect(result.totalDurationSeconds).toBe(43200);
+    expect(result.maxPrepaymentTrx).toBe(confirmedCap);
     expect(result.txId).toBe("tx_renewal_123");
 
     // Renewal below minimum 50,000 energy must reject at service layer too
-    await expect(rentEnergy(RECEIVER, 10000, 0, "mainnet")).rejects.toThrow(/50,000/);
+    await expect(rentEnergy(RECEIVER, 10000, 0, "mainnet", { maxPrepaymentTrx: 1000 })).rejects.toThrow(/50,000/);
   });
 });

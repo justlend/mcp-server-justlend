@@ -340,6 +340,7 @@ Present as a structured portfolio report with clear sections, numbers, and actio
    - receiverAddress='${receiverAddress}'
    - energyAmount=${energyAmount}
    - durationHours matching the preview's \`durationHours\` / \`rentEnergyParams.durationHours\` (NOT \`totalDurationHours\`: \`${durationDays} * 24\` for new rentals; \`0\`/omitted or confirmed additional hours for renewals)
+   - maxPrepaymentTrx matching the preview's \`rentEnergyParams.maxPrepaymentTrx\` (if rates move above this cap, re-quote with \`calculate_energy_rental_price\` and re-confirm with the user before retrying)
 
 ## Post-Rental Verification
 7. Call the \`get_energy_rent_info\` tool to confirm the rental is active.

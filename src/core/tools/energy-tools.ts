@@ -299,6 +299,10 @@ export function registerEnergyTools(server: McpServer) {
             const totalDurationSeconds = estimate.totalDurationSeconds ?? (remainingSeconds + additionalSeconds);
             const totalDurationHours = totalDurationSeconds / 3600;
             const existingRemainingHours = remainingSeconds / 3600;
+            const quotedPrepaymentTrx =
+              typeof estimate.quotedPrepaymentTrx === "number" && Number.isFinite(estimate.quotedPrepaymentTrx)
+                ? estimate.quotedPrepaymentTrx
+                : Math.ceil(Math.round(estimate.renewalPrepayment * 1e6 * 10) / 10) / 1e6;
             return {
               content: [{
                 type: "text", text: JSON.stringify({
@@ -312,21 +316,23 @@ export function registerEnergyTools(server: McpServer) {
                   totalDurationHours,
                   durationSeconds: additionalSeconds,
                   durationHours: additionalHours,
+                  quotedPrepaymentTrx,
                   rentEnergyParams: {
                     receiverAddress,
                     energyAmount,
                     durationHours: additionalHours,
+                    maxPrepaymentTrx: quotedPrepaymentTrx,
                     network,
                   },
                   remainingSecondsSource: resolvedRemaining.source,
                   summary:
                     `Renewal preview: adding ${energyAmount} energy and +${additionalHours.toFixed(2)}h ` +
                     `(existing remaining: ${existingRemainingHours.toFixed(2)}h -> total duration: ${totalDurationHours.toFixed(2)}h) ` +
-                    `costs ~${estimate.renewalPrepayment.toFixed(2)} TRX prepayment ` +
+                    `costs ~${quotedPrepaymentTrx.toFixed(6)} TRX prepayment ` +
                     `(existing deposit: ${estimate.existingSecurityDeposit.toFixed(2)} TRX, ` +
                     `existing TRX: ${estimate.existingTrxAmount.toFixed(2)}, ` +
                     `total TRX after: ${estimate.totalTrxAmount}). ` +
-                    `Confirm before calling rent_energy with durationHours=${additionalHours} (do not pass totalDurationHours).`,
+                    `Confirm before calling rent_energy with durationHours=${additionalHours} and maxPrepaymentTrx=${quotedPrepaymentTrx} (do not pass totalDurationHours).`,
                 }, null, 2)
               }]
             };
@@ -342,6 +348,10 @@ export function registerEnergyTools(server: McpServer) {
         }
         const durationSeconds = durationHours * 3600;
         const estimate = await services.calculateRentalPrice(energyAmount, durationSeconds, network);
+        const quotedPrepaymentTrx =
+          typeof estimate.quotedPrepaymentTrx === "number" && Number.isFinite(estimate.quotedPrepaymentTrx)
+            ? estimate.quotedPrepaymentTrx
+            : Math.ceil(Math.round(estimate.totalPrepayment * 1e6 * 10) / 10) / 1e6;
         return {
           content: [{
             type: "text", text: JSON.stringify({
@@ -351,14 +361,17 @@ export function registerEnergyTools(server: McpServer) {
               durationHours,
               totalDurationSeconds: durationSeconds,
               totalDurationHours: durationHours,
+              quotedPrepaymentTrx,
               rentEnergyParams: {
                 ...(receiverAddress ? { receiverAddress } : {}),
                 energyAmount,
                 durationHours,
+                maxPrepaymentTrx: quotedPrepaymentTrx,
                 network,
               },
-              summary: `Renting ${energyAmount} energy for ${durationHours} hours costs ~${estimate.totalPrepayment.toFixed(2)} TRX ` +
-                `(daily: ${estimate.dailyRentalCost.toFixed(2)} TRX, deposit: ${estimate.securityDeposit.toFixed(2)} TRX)`,
+              summary: `Renting ${energyAmount} energy for ${durationHours} hours costs ~${quotedPrepaymentTrx.toFixed(6)} TRX ` +
+                `(daily: ${estimate.dailyRentalCost.toFixed(2)} TRX, deposit: ${estimate.securityDeposit.toFixed(2)} TRX). ` +
+                `Pass maxPrepaymentTrx=${quotedPrepaymentTrx} when confirming rent_energy.`,
             }, null, 2)
           }]
         };
@@ -484,20 +497,29 @@ export function registerEnergyTools(server: McpServer) {
         "For RENEWALS (existing active rental to the same receiver): durationHours is OPTIONAL and ADDITIVE — " +
         "omit or pass 0 to keep the existing order's remaining duration, or pass > 0 to ADD extra hours onto the remaining duration " +
         "(totalDuration = existingRemaining + durationHours, included in renewal prepayment). Minimum energy for renewal is 50,000. " +
-        "Always preview first with calculate_energy_rental_price (passing receiverAddress and the same durationHours — use the preview's durationHours or rentEnergyParams, never totalDurationHours) and confirm added duration, total duration, and prepayment before calling rent_energy. " +
-        "Pre-checks: rental not paused, amount within limits, sufficient TRX balance.",
+        "Always preview first with calculate_energy_rental_price (passing receiverAddress and the same durationHours — forward rentEnergyParams including durationHours and maxPrepaymentTrx, never totalDurationHours) and confirm added duration, total duration, and prepayment cap before calling rent_energy. " +
+        "Execution aborts BEFORE signing if the live required prepayment exceeds maxPrepaymentTrx. " +
+        "Pre-checks: rental not paused, amount within limits, live prepayment <= maxPrepaymentTrx, sufficient TRX balance.",
       inputSchema: {
         receiverAddress: tronAddress("Address that will receive the energy"),
         energyAmount: z.coerce.number().finite().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
         durationHours: z.coerce.number().finite().min(0).optional().describe("Rental duration in hours. Required for NEW rentals (minimum 1 hour). For RENEWALS: optional ADDITIONAL hours added to the existing order's remaining duration (0 or omitted = keep current remaining duration; > 0 extends total duration and increases renewal prepayment; required > 0 if expired)."),
+        maxPrepaymentTrx: z.number().finite().min(0).describe("User-confirmed maximum TRX prepayment ceiling from calculate_energy_rental_price (e.g. rentEnergyParams.maxPrepaymentTrx). Aborts before signing if live prepayment exceeds this cap."),
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
       annotations: { title: "Rent Energy", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    async ({ receiverAddress, energyAmount, durationHours, network = services.getGlobalNetwork() }) => {
+    async ({ receiverAddress, energyAmount, durationHours, maxPrepaymentTrx, network = services.getGlobalNetwork() }) => {
       try {
+        if (typeof maxPrepaymentTrx !== "number" || !Number.isFinite(maxPrepaymentTrx) || maxPrepaymentTrx < 0) {
+          throw new Error(
+            "maxPrepaymentTrx (non-negative finite number from calculate_energy_rental_price) is required before executing rent_energy",
+          );
+        }
         const durationSeconds = durationHours !== undefined ? durationHours * 3600 : undefined;
-        const result = await services.rentEnergy(receiverAddress, energyAmount, durationSeconds, network);
+        const result = await services.rentEnergy(receiverAddress, energyAmount, durationSeconds, network, {
+          maxPrepaymentTrx,
+        });
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       } catch (error: any) {
         return toolError(error);
