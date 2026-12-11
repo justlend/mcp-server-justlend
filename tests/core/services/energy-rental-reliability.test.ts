@@ -41,6 +41,8 @@ import {
   getUserRentalOrders,
   rentEnergy,
   returnEnergyRental,
+  computePrepaymentSun,
+  trxToSunFloor,
 } from "../../../src/core/services/energy-rental.js";
 
 const padUint = (n: bigint | number) => BigInt(n).toString(16).padStart(64, "0");
@@ -1087,6 +1089,120 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     const inconsistentReceiver = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet", { maxPages: 1 });
     expect(inconsistentReceiver.source).toBe("on-chain-event-scan");
     expect(inconsistentReceiver.complete).toBe(false);
+
+    // Oversized backend page (orders.length > pageSize) MUST be rejected as inconsistent pagination
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("/strx/rent/allOrderList")) {
+        return {
+          ok: true,
+          json: async () => ({
+            code: 0,
+            data: {
+              total: 5,
+              receiverTotal: 0,
+              orders: Array.from({ length: 5 }, (_, i) => ({ renter: RENTER, receiver: `${RECEIVER}_${i}` })),
+              receiverOrders: [],
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: [],
+          meta: {},
+        }),
+      };
+    }) as any;
+    const oversizedFallback = await getUserRentalOrders(RENTER, "renter", 0, 2, "mainnet");
+    expect(oversizedFallback.source).toBe("on-chain-event-scan");
+  });
+
+  it("applies deterministic page/pageSize slicing on complete event scans and never repeats page 0 orders on subsequent pages", async () => {
+    const R1 = "TU3kjFuhtEo42tsCBtfYUAZxoqQ4yuSLQ5";
+    const R2 = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+    const R3 = "TMwFHYXLJaRUPeW6421aqXL4ZEzPRFGkGT";
+    const R1_HEX = "0x" + "0".repeat(36) + "2222";
+    const R2_HEX = "0x" + "0".repeat(36) + "3333";
+    const R3_HEX = "0x" + "0".repeat(36) + "4444";
+
+    const tronWeb = {
+      ...makeTronWeb((selector) => {
+        if (selector === "getRentInfo(address,address,uint256)") return pad3Words(100_000_000, 1, 0);
+        if (selector === "rentals(address,address,uint256)") return pad3Words(2_000_000_000, 100_000_000, 1);
+        return null;
+      }),
+      address: {
+        fromHex: (hex: string) => {
+          const low = hex.toLowerCase();
+          if (low.endsWith("1111")) return RENTER;
+          if (low.endsWith("2222")) return R1;
+          if (low.endsWith("3333")) return R2;
+          if (low.endsWith("4444")) return R3;
+          return OTHER;
+        },
+      },
+    };
+    mockGetTronWeb.mockReturnValue(tronWeb);
+
+    // Complete event scan with 3 active renter orders
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: [
+          { result: { renter: RENTER_HEX, receiver: R1_HEX } },
+          { result: { renter: RENTER_HEX, receiver: R2_HEX } },
+          { result: { renter: RENTER_HEX, receiver: R3_HEX } },
+        ],
+        meta: {},
+      }),
+    })) as any;
+
+    const p0 = await getUserRentalOrders(RENTER, "renter", 0, 2, "nile");
+    expect(p0.source).toBe("on-chain-event-scan");
+    expect(p0.total).toBe(3);
+    expect(p0.orders).toHaveLength(2);
+    expect((p0 as any).hasMore).toBe(true);
+    expect((p0 as any).eventScanComplete).toBe(true);
+    expect(p0.complete).toBe(false);
+    expect((p0 as any).page).toBe(0);
+    expect((p0 as any).pageSize).toBe(2);
+
+    const p1 = await getUserRentalOrders(RENTER, "renter", 1, 2, "nile");
+    expect(p1.total).toBe(3);
+    expect(p1.orders).toHaveLength(1);
+    expect((p1 as any).hasMore).toBe(false);
+    expect((p1 as any).page).toBe(1);
+
+    // Page 0 and Page 1 must be disjoint and together cover all 3 orders
+    const allReceivers = [...p0.orders, ...p1.orders].map((o: any) => o.receiver);
+    expect(new Set(allReceivers)).toEqual(new Set([R1, R2, R3]));
+
+    // Out-of-range page 2 must return empty array (never repeat earlier orders)
+    const p2 = await getUserRentalOrders(RENTER, "renter", 2, 2, "nile");
+    expect(p2.total).toBe(3);
+    expect(p2.orders).toHaveLength(0);
+    expect((p2 as any).hasMore).toBe(false);
+
+    // Incomplete event scan with offset page > 0 (and no eventCursor) must NOT repeat page 0's partial orders
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: [{ result: { renter: RENTER_HEX, receiver: R1_HEX } }],
+        meta: { fingerprint: "more_events_fp" },
+      }),
+    })) as any;
+    const incompleteP1 = await getUserRentalOrders(RENTER, "renter", 1, 2, "nile", { maxPages: 1 });
+    expect(incompleteP1.source).toBe("on-chain-event-scan");
+    expect(incompleteP1.complete).toBe(false);
+    expect(incompleteP1.total).toBeNull();
+    expect(incompleteP1.orders).toHaveLength(0);
+    expect(incompleteP1.cursor).toBe("more_events_fp");
+    expect(incompleteP1.warning).toMatch(/eventCursor/i);
   });
 
   it("rejects cross-origin eventCursor URLs and throws instead of returning total=0 when both backend API and event scan fail", async () => {
@@ -1394,5 +1510,33 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     await expect(
       rentEnergy(RECEIVER, 10000, 0, "mainnet", { maxPrepaymentTrx: 1000, expectedIsRenewal: true }),
     ).rejects.toThrow(/50,000/);
+  });
+
+  it("trxToSunFloor and computePrepaymentSun round-trip quotedPrepaymentTrx without 1-SUN floating-point rejection", () => {
+    // Values where `Math.floor(Math.round(x * 1e6 * 1e4) / 1e4)` lost 1 SUN due to IEEE-754 overflow
+    const precisionCases: bigint[] = [
+      0n,
+      1n,
+      182_800_001n,
+      1_050_794_123_456n, // 1,050,794.123456 TRX
+      8_500_000_000_004n, // 8,500,000.000004 TRX
+      1_000_000_000_000_005n, // 1,000,000,000.000005 TRX
+    ];
+    for (const sun of precisionCases) {
+      const quotedTrx = Number(sun) / 1e6;
+      expect(computePrepaymentSun(quotedTrx)).toBe(sun);
+      expect(trxToSunFloor(quotedTrx)).toBe(sun);
+    }
+
+    // Sub-sun fractional ceiling must NEVER round up above user-confirmed cap
+    expect(trxToSunFloor(182.8000019)).toBe(182_800_001n);
+    expect(trxToSunFloor(182.8000019999)).toBe(182_800_001n);
+    expect(trxToSunFloor(1e-7)).toBe(0n);
+    expect(trxToSunFloor(1e-6)).toBe(1n);
+
+    // IEEE-754 representation dust just above/below an integer sun snaps cleanly in computePrepaymentSun
+    expect(computePrepaymentSun(20.086400000000003)).toBe(20_086_400n);
+    expect(computePrepaymentSun(182.79999999999998)).toBe(182_800_000n);
+    expect(computePrepaymentSun(100.0000001)).toBe(100_000_001n);
   });
 });

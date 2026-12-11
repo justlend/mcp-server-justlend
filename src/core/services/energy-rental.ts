@@ -61,14 +61,65 @@ function parseNonNegativeInteger(value: unknown): number | null {
   return num !== null && Number.isSafeInteger(num) ? num : null;
 }
 
+function parseNonNegativeDecimalParts(value: number): { digits: string; exp: number } {
+  const s = value.toString().toLowerCase();
+  if (s.includes("e")) {
+    const [mantissa, expPart] = s.split("e");
+    const [intPart, fracPart = ""] = mantissa.split(".");
+    return {
+      digits: intPart + fracPart,
+      exp: Number(expPart) - fracPart.length,
+    };
+  }
+  const [intPart, fracPart = ""] = s.split(".");
+  return {
+    digits: intPart + fracPart,
+    exp: -fracPart.length,
+  };
+}
+
 /**
- * Convert a TRX prepayment float to integer SUN (ceil) matching rentEnergy's callValue rounding.
+ * Convert a non-negative finite TRX amount to integer SUN (floor) via exact decimal shifting.
+ * Avoids IEEE-754 multiplication overflow so round-tripping `quotedPrepaymentTrx = Number(sun) / 1e6`
+ * never loses 1 SUN and sub-sun fractions are never rounded up.
+ */
+export function trxToSunFloor(trx: number): bigint {
+  if (!Number.isFinite(trx) || trx < 0) {
+    throw new Error("TRX amount must be a finite non-negative number");
+  }
+  if (trx === 0) return 0n;
+  const { digits, exp } = parseNonNegativeDecimalParts(trx);
+  const shift = exp + 6;
+  if (shift >= 0) {
+    return BigInt(digits + "0".repeat(shift));
+  }
+  const cut = digits.length + shift;
+  if (cut <= 0) return 0n;
+  return BigInt(digits.slice(0, cut));
+}
+
+/**
+ * Convert a TRX prepayment float to integer SUN (ceil) matching rentEnergy's callValue rounding,
+ * using exact decimal shifting to avoid floating-point safe-integer overflow while snapping
+ * sub-0.05 SUN IEEE-754 representation dust.
  */
 export function computePrepaymentSun(prepaymentTrx: number): bigint {
   if (!Number.isFinite(prepaymentTrx) || prepaymentTrx < 0) {
     throw new Error("Prepayment amount must be a finite non-negative number");
   }
-  return BigInt(Math.ceil(Math.round(prepaymentTrx * TRX_PRECISION * 10) / 10));
+  if (prepaymentTrx === 0) return 0n;
+  const { digits, exp } = parseNonNegativeDecimalParts(prepaymentTrx);
+  const shift = exp + 6;
+  if (shift >= 0) {
+    return BigInt(digits + "0".repeat(shift));
+  }
+  const cut = digits.length + shift;
+  const intSun = cut > 0 ? BigInt(digits.slice(0, cut)) : 0n;
+  const fracStr = cut >= 0 ? digits.slice(cut) : "0".repeat(-cut) + digits;
+  const firstFracDigit = fracStr.length > 0 ? Number(fracStr[0]) : 0;
+  const secondFracDigit = fracStr.length > 1 ? Number(fracStr[1]) : 0;
+  const roundedTenth = firstFracDigit + (secondFracDigit >= 5 ? 1 : 0);
+  return roundedTenth > 0 ? intSun + 1n : intSun;
 }
 
 export interface RentEnergyOptions {
@@ -1184,6 +1235,7 @@ export async function getUserRentalOrders(
       // 1. Empty page when total claims orders exist at this offset (check orders on page 0 for type='receiver' too,
       //    because self-rental detection relies on page 0 of orders).
       // 2. Understated total smaller than the offset + returned rows.
+      // 3. Oversized page returning more rows than requested pageSize.
       if (
         ((type !== "receiver" || page === 0) &&
           parsedApiTotal !== null &&
@@ -1193,18 +1245,19 @@ export async function getUserRentalOrders(
           parsedApiReceiverTotal !== null &&
           page * pageSize < parsedApiReceiverTotal &&
           receiverOrders.length === 0) ||
-        ((type !== "receiver" || page === 0) &&
-          parsedApiTotal !== null &&
+        (parsedApiTotal !== null &&
           renterOrders.length > 0 &&
           parsedApiTotal < page * pageSize + renterOrders.length) ||
         (type !== "renter" &&
           parsedApiReceiverTotal !== null &&
           receiverOrders.length > 0 &&
-          parsedApiReceiverTotal < page * pageSize + receiverOrders.length)
+          parsedApiReceiverTotal < page * pageSize + receiverOrders.length) ||
+        ((type !== "receiver" || page === 0) && renterOrders.length > pageSize) ||
+        (type !== "renter" && receiverOrders.length > pageSize)
       ) {
         throw new Error(
           `Rental order API returned inconsistent pagination on page ${page} ` +
-          `(total=${parsedApiTotal}, orders=${renterOrders.length}, receiverTotal=${parsedApiReceiverTotal}, receiverOrders=${receiverOrders.length})`,
+          `(total=${parsedApiTotal}, orders=${renterOrders.length}, receiverTotal=${parsedApiReceiverTotal}, receiverOrders=${receiverOrders.length}, pageSize=${pageSize})`,
         );
       }
 
@@ -1222,8 +1275,8 @@ export async function getUserRentalOrders(
 
       // Self-rentals (renter === receiver === address) can only be safely deduplicated and merged into receiverOrders
       // when BOTH backend lists fit on page 0 AND the merged receiver list STILL fits within pageSize.
-      // When parsedApiTotal === 0, zero renter orders exist at all so no self-rental can exist on any page.
-      const noPossibleSelfRentals = parsedApiTotal === 0;
+      // When parsedApiTotal === 0 and renterOrders is empty, zero renter orders exist so no self-rental can exist.
+      const noPossibleSelfRentals = parsedApiTotal === 0 && renterOrders.length === 0;
       const bothBackendListsSinglePage = page === 0 && !hasMoreRenterRaw && !hasMoreReceiverRaw;
       let resolvedReceiverOrders = receiverOrders;
       let selfRentalsMerged = noPossibleSelfRentals;
@@ -1388,24 +1441,82 @@ export async function getUserRentalOrders(
     );
   }
 
-  const filteredRenterOrders = type === "receiver" ? [] : eventOrders.orders;
-  const filteredReceiverOrders = type === "renter" ? [] : eventOrders.receiverOrders;
+  const compareOrderPairs = (a: any, b: any): number => {
+    const keyA = `${a?.renter ?? ""}-${a?.receiver ?? ""}`;
+    const keyB = `${b?.renter ?? ""}-${b?.receiver ?? ""}`;
+    return keyA.localeCompare(keyB);
+  };
+  const filteredRenterOrders =
+    type === "receiver" ? [] : [...eventOrders.orders].sort(compareOrderPairs);
+  const filteredReceiverOrders =
+    type === "renter" ? [] : [...eventOrders.receiverOrders].sort(compareOrderPairs);
 
   if (eventOrders.complete) {
+    const start = page * pageSize;
+    const end = start + pageSize;
+    const pagedRenterOrders = filteredRenterOrders.slice(start, end);
+    const pagedReceiverOrders = filteredReceiverOrders.slice(start, end);
+    const total = filteredRenterOrders.length;
+    const receiverTotal = filteredReceiverOrders.length;
+    const hasMoreRenter = end < total;
+    const hasMoreReceiver = end < receiverTotal;
+    const hasMore =
+      type === "renter"
+        ? hasMoreRenter
+        : type === "receiver"
+          ? hasMoreReceiver
+          : hasMoreRenter || hasMoreReceiver;
+    const isCompleteSinglePage = page === 0 && !hasMore;
+
     return {
-      total: filteredRenterOrders.length,
-      receiverTotal: filteredReceiverOrders.length,
-      orders: filteredRenterOrders,
-      receiverOrders: filteredReceiverOrders,
+      total,
+      receiverTotal,
+      orders: pagedRenterOrders,
+      receiverOrders: pagedReceiverOrders,
       source: "on-chain-event-scan" as const,
-      complete: true,
-      completeness: "complete" as DataCompleteness,
+      complete: isCompleteSinglePage,
+      completeness: (isCompleteSinglePage ? "complete" : "incomplete") as DataCompleteness,
+      eventScanComplete: true,
+      hasMore,
+      page,
+      pageSize,
       isResumedSlice: false,
       reachedEnd: true,
       cursor: null,
       pagesScanned: eventOrders.pagesScanned,
       unverifiedEvents: 0,
       unverifiedPairs: 0,
+    };
+  }
+
+  // An incomplete event scan without eventCursor cannot be deterministically sliced by offset `page > 0`;
+  // never repeat page 0's partial results on subsequent offset pages.
+  if (!normalizedCursor && page > 0) {
+    return {
+      total: null,
+      receiverTotal: null,
+      scannedOrderCount: 0,
+      scannedReceiverOrderCount: 0,
+      orders: [],
+      receiverOrders: [],
+      source: "on-chain-event-scan" as const,
+      complete: false,
+      completeness: "incomplete" as DataCompleteness,
+      eventScanComplete: false,
+      hasMore: Boolean(eventOrders.cursor),
+      page,
+      pageSize,
+      isResumedSlice: false,
+      reachedEnd: eventOrders.reachedEnd,
+      cursor: eventOrders.cursor,
+      pagesScanned: eventOrders.pagesScanned,
+      unverifiedEvents: eventOrders.unverifiedEvents,
+      unverifiedPairs: eventOrders.unverifiedPairs,
+      ...(eventOrders.unverifiedPairAddresses ? { unverifiedPairAddresses: eventOrders.unverifiedPairAddresses } : {}),
+      ...(eventOrders.error ? { scanError: eventOrders.error } : {}),
+      warning:
+        `On-chain event scan did not complete, so offset pagination (page=${page}) cannot be applied without duplicating page 0 results. ` +
+        `Restart from page=0 and paginate with eventCursor, or query get_energy_rent_info directly for known counterparties.`,
     };
   }
 
@@ -1431,6 +1542,10 @@ export async function getUserRentalOrders(
     source: "on-chain-event-scan" as const,
     complete: false,
     completeness: "incomplete" as DataCompleteness,
+    eventScanComplete: false,
+    hasMore: Boolean(eventOrders.cursor),
+    page,
+    pageSize,
     isResumedSlice: eventOrders.resumedFromCursor,
     reachedEnd: eventOrders.reachedEnd,
     cursor: eventOrders.cursor,
@@ -1774,9 +1889,7 @@ export async function rentEnergy(
 
   // Enforce user-confirmed prepayment cap BEFORE signing/broadcasting so rate drift cannot silently overcharge.
   if (options.maxPrepaymentTrx !== undefined) {
-    const maxPrepaymentSun = BigInt(
-      Math.floor(Math.round(options.maxPrepaymentTrx * TRX_PRECISION * 1e4) / 1e4),
-    );
+    const maxPrepaymentSun = trxToSunFloor(options.maxPrepaymentTrx);
     if (prepaymentSun > maxPrepaymentSun) {
       throw new Error(
         `Live required prepayment (${requiredPrepaymentTrx.toFixed(6)} TRX) exceeds confirmed maxPrepaymentTrx ` +
