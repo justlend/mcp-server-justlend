@@ -259,8 +259,8 @@ export function registerEnergyTools(server: McpServer) {
         "The returned durationHours ALWAYS matches the additive input safe to pass directly to rent_energy (totalDurationHours reports existingRemainingHours + additionalDurationHours). " +
         "Review added duration, total duration, and prepayment before calling rent_energy.",
       inputSchema: {
-        energyAmount: z.coerce.number().finite().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
-        durationHours: z.coerce.number().finite().min(0).optional().describe("Rental duration in hours. Required for new rentals (minimum 1). Optional and ADDITIVE for renewals (default 0 = no additional time; > 0 adds hours to existing remaining duration and increases prepayment)."),
+        energyAmount: z.number().finite().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
+        durationHours: z.number().finite().min(0).optional().describe("Rental duration in hours. Required for new rentals (minimum 1). Optional and ADDITIVE for renewals (default 0 = no additional time; > 0 adds hours to existing remaining duration and increases prepayment)."),
         receiverAddress: tronAddress("Receiver address. If provided, checks for existing rental to calculate renewal cost.").optional(),
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
@@ -322,6 +322,7 @@ export function registerEnergyTools(server: McpServer) {
                     energyAmount,
                     durationHours: additionalHours,
                     maxPrepaymentTrx: quotedPrepaymentTrx,
+                    expectedIsRenewal: true,
                     network,
                   },
                   remainingSecondsSource: resolvedRemaining.source,
@@ -332,7 +333,7 @@ export function registerEnergyTools(server: McpServer) {
                     `(existing deposit: ${estimate.existingSecurityDeposit.toFixed(2)} TRX, ` +
                     `existing TRX: ${estimate.existingTrxAmount.toFixed(2)}, ` +
                     `total TRX after: ${estimate.totalTrxAmount}). ` +
-                    `Confirm before calling rent_energy with durationHours=${additionalHours} and maxPrepaymentTrx=${quotedPrepaymentTrx} (do not pass totalDurationHours).`,
+                    `Confirm before calling rent_energy with durationHours=${additionalHours}, maxPrepaymentTrx=${quotedPrepaymentTrx}, and expectedIsRenewal=true (do not pass totalDurationHours).`,
                 }, null, 2)
               }]
             };
@@ -367,11 +368,12 @@ export function registerEnergyTools(server: McpServer) {
                 energyAmount,
                 durationHours,
                 maxPrepaymentTrx: quotedPrepaymentTrx,
+                expectedIsRenewal: false,
                 network,
               },
               summary: `Renting ${energyAmount} energy for ${durationHours} hours costs ~${quotedPrepaymentTrx.toFixed(6)} TRX ` +
                 `(daily: ${estimate.dailyRentalCost.toFixed(2)} TRX, deposit: ${estimate.securityDeposit.toFixed(2)} TRX). ` +
-                `Pass maxPrepaymentTrx=${quotedPrepaymentTrx} when confirming rent_energy.`,
+                `Pass maxPrepaymentTrx=${quotedPrepaymentTrx} and expectedIsRenewal=false when confirming rent_energy.`,
             }, null, 2)
           }]
         };
@@ -414,8 +416,8 @@ export function registerEnergyTools(server: McpServer) {
       inputSchema: {
         address: tronAddress("Address to query. Default: configured wallet").optional(),
         type: z.enum(["renter", "receiver", "all"]).optional().describe("Filter by role. Default: all"),
-        page: z.number().optional().describe("Page number (0-indexed). Default: 0"),
-        pageSize: z.number().optional().describe("Results per page. Default: 10"),
+        page: z.number().int().min(0).optional().describe("Page number (0-indexed). Default: 0"),
+        pageSize: z.number().int().positive().optional().describe("Results per page. Default: 10"),
         network: z.string().optional().describe("Network. Default: mainnet"),
         eventCursor: z.string().optional().describe("Optional TronGrid event fingerprint cursor to resume an incomplete on-chain event fallback scan"),
       },
@@ -497,28 +499,35 @@ export function registerEnergyTools(server: McpServer) {
         "For RENEWALS (existing active rental to the same receiver): durationHours is OPTIONAL and ADDITIVE — " +
         "omit or pass 0 to keep the existing order's remaining duration, or pass > 0 to ADD extra hours onto the remaining duration " +
         "(totalDuration = existingRemaining + durationHours, included in renewal prepayment). Minimum energy for renewal is 50,000. " +
-        "Always preview first with calculate_energy_rental_price (passing receiverAddress and the same durationHours — forward rentEnergyParams including durationHours and maxPrepaymentTrx, never totalDurationHours) and confirm added duration, total duration, and prepayment cap before calling rent_energy. " +
-        "Execution aborts BEFORE signing if the live required prepayment exceeds maxPrepaymentTrx. " +
-        "Pre-checks: rental not paused, amount within limits, live prepayment <= maxPrepaymentTrx, sufficient TRX balance.",
+        "Always preview first with calculate_energy_rental_price (passing receiverAddress and the same durationHours — forward rentEnergyParams including durationHours, maxPrepaymentTrx, and expectedIsRenewal, never totalDurationHours) and confirm order type, added duration, total duration, and prepayment cap before calling rent_energy. " +
+        "Execution aborts BEFORE signing if live order existence disagrees with expectedIsRenewal or if live required prepayment exceeds maxPrepaymentTrx. " +
+        "Pre-checks: rental not paused, expectedIsRenewal matches on-chain order state, amount within limits, live prepayment <= maxPrepaymentTrx, sufficient TRX balance.",
       inputSchema: {
         receiverAddress: tronAddress("Address that will receive the energy"),
-        energyAmount: z.coerce.number().finite().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
-        durationHours: z.coerce.number().finite().min(0).optional().describe("Rental duration in hours. Required for NEW rentals (minimum 1 hour). For RENEWALS: optional ADDITIONAL hours added to the existing order's remaining duration (0 or omitted = keep current remaining duration; > 0 extends total duration and increases renewal prepayment; required > 0 if expired)."),
+        energyAmount: z.number().finite().min(50000).describe("Amount of energy to rent (minimum 300,000 for new rental, minimum 50,000 for renewal)"),
+        durationHours: z.number().finite().min(0).optional().describe("Rental duration in hours. Required for NEW rentals (minimum 1 hour). For RENEWALS: optional ADDITIONAL hours added to the existing order's remaining duration (0 or omitted = keep current remaining duration; > 0 extends total duration and increases renewal prepayment; required > 0 if expired)."),
         maxPrepaymentTrx: z.number().finite().min(0).describe("User-confirmed maximum TRX prepayment ceiling from calculate_energy_rental_price (e.g. rentEnergyParams.maxPrepaymentTrx). Aborts before signing if live prepayment exceeds this cap."),
+        expectedIsRenewal: z.boolean().describe("Whether the confirmed preview was a renewal (true) or a new rental (false), matching calculate_energy_rental_price's isRenewal / rentEnergyParams.expectedIsRenewal. Aborts before signing if on-chain order state changed since preview."),
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
       annotations: { title: "Rent Energy", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    async ({ receiverAddress, energyAmount, durationHours, maxPrepaymentTrx, network = services.getGlobalNetwork() }) => {
+    async ({ receiverAddress, energyAmount, durationHours, maxPrepaymentTrx, expectedIsRenewal, network = services.getGlobalNetwork() }) => {
       try {
         if (typeof maxPrepaymentTrx !== "number" || !Number.isFinite(maxPrepaymentTrx) || maxPrepaymentTrx < 0) {
           throw new Error(
             "maxPrepaymentTrx (non-negative finite number from calculate_energy_rental_price) is required before executing rent_energy",
           );
         }
+        if (typeof expectedIsRenewal !== "boolean") {
+          throw new Error(
+            "expectedIsRenewal (boolean matching calculate_energy_rental_price's isRenewal) is required before executing rent_energy",
+          );
+        }
         const durationSeconds = durationHours !== undefined ? durationHours * 3600 : undefined;
         const result = await services.rentEnergy(receiverAddress, energyAmount, durationSeconds, network, {
           maxPrepaymentTrx,
+          expectedIsRenewal,
         });
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       } catch (error: any) {

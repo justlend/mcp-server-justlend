@@ -341,6 +341,7 @@ Present as a structured portfolio report with clear sections, numbers, and actio
    - energyAmount=${energyAmount}
    - durationHours matching the preview's \`durationHours\` / \`rentEnergyParams.durationHours\` (NOT \`totalDurationHours\`: \`${durationDays} * 24\` for new rentals; \`0\`/omitted or confirmed additional hours for renewals)
    - maxPrepaymentTrx matching the preview's \`rentEnergyParams.maxPrepaymentTrx\` (if rates move above this cap, re-quote with \`calculate_energy_rental_price\` and re-confirm with the user before retrying)
+   - expectedIsRenewal matching the preview's \`isRenewal\` / \`rentEnergyParams.expectedIsRenewal\` (if order existence changes before execution, re-quote and re-confirm before retrying)
 
 ## Post-Rental Verification
 7. Call the \`get_energy_rent_info\` tool to confirm the rental is active.

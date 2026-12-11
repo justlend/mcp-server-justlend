@@ -1088,6 +1088,7 @@ describe("Energy Rental Tools", () => {
       energyAmount: 100000,
       durationHours: 12,
       maxPrepaymentTrx: 420,
+      expectedIsRenewal: true,
       network: "mainnet",
     });
     expect(output.renewalPrepayment).toBe(420);
@@ -1095,6 +1096,7 @@ describe("Energy Rental Tools", () => {
     expect(output.summary).toContain("36.00h");
     expect(output.summary).toContain("durationHours=12");
     expect(output.summary).toContain("maxPrepaymentTrx=420");
+    expect(output.summary).toContain("expectedIsRenewal=true");
     expect(services.resolveExistingRentalRemainingSeconds).toHaveBeenCalled();
     expect(services.calculateRenewalPrice).toHaveBeenCalledWith(100000, 10000, 200, 86400, 43200, "mainnet");
 
@@ -1131,12 +1133,13 @@ describe("Energy Rental Tools", () => {
     );
   });
 
-  it("rent_energy should require maxPrepaymentTrx, forward it to services.rentEnergy, and support additive renewal durationHours=0", async () => {
+  it("rent_energy should require maxPrepaymentTrx and expectedIsRenewal, forward them to services.rentEnergy, and support additive renewal durationHours=0", async () => {
     const result = await callTool("rent_energy", {
       receiverAddress: "TReceiver123",
       energyAmount: 300000,
       durationHours: 168,
       maxPrepaymentTrx: 850,
+      expectedIsRenewal: false,
     });
     const output = getToolOutput(result);
     expect(output.txId).toBe("mock_rent_energy_tx_id_123");
@@ -1147,7 +1150,7 @@ describe("Energy Rental Tools", () => {
       300000,
       604800,
       "mainnet",
-      { maxPrepaymentTrx: 850 },
+      { maxPrepaymentTrx: 850, expectedIsRenewal: false },
     );
 
     await callTool("rent_energy", {
@@ -1155,30 +1158,46 @@ describe("Energy Rental Tools", () => {
       energyAmount: 100000,
       durationHours: 0,
       maxPrepaymentTrx: 420,
+      expectedIsRenewal: true,
     });
     expect(services.rentEnergy).toHaveBeenLastCalledWith(
       "TReceiver123",
       100000,
       0,
       "mainnet",
-      { maxPrepaymentTrx: 420 },
+      { maxPrepaymentTrx: 420, expectedIsRenewal: true },
     );
 
-    // Calling rent_energy without maxPrepaymentTrx must be rejected at both schema and handler layers
+    // Calling rent_energy without maxPrepaymentTrx or expectedIsRenewal must be rejected at both schema and handler layers
     const rentTool = registeredTools.get("rent_energy");
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(undefined).success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse("").success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(null).success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(-1).success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(0).success).toBe(true);
+    expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse(undefined).success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse("true").success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse(true).success).toBe(true);
+    expect(rentTool?.config?.inputSchema?.durationHours?.safeParse("").success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.durationHours?.safeParse(null).success).toBe(false);
 
     const missingCap = await callTool("rent_energy", {
       receiverAddress: "TReceiver123",
       energyAmount: 300000,
       durationHours: 24,
+      expectedIsRenewal: false,
     });
     expect(missingCap.isError).toBe(true);
     expect(getToolOutput(missingCap).error).toMatch(/maxPrepaymentTrx/i);
+
+    const missingMode = await callTool("rent_energy", {
+      receiverAddress: "TReceiver123",
+      energyAmount: 300000,
+      durationHours: 24,
+      maxPrepaymentTrx: 850,
+    });
+    expect(missingMode.isError).toBe(true);
+    expect(getToolOutput(missingMode).error).toMatch(/expectedIsRenewal/i);
   });
 
   it("return_energy_rental should call services.returnEnergyRental", async () => {

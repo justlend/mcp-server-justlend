@@ -50,6 +50,11 @@ const RENTER = "TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL";
 const RECEIVER = "TU3kjFuhtEo42tsCBtfYUAZxoqQ4yuSLQ5";
 const OTHER = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
 
+const RENTER_HEX = "0x" + "0".repeat(36) + "1111";
+const RECEIVER_HEX = "0x" + "0".repeat(36) + "2222";
+const OTHER_A_HEX = "0x" + "0".repeat(36) + "aaaa";
+const OTHER_B_HEX = "0x" + "0".repeat(36) + "bbbb";
+
 type SelectorResult =
   | string
   | null
@@ -474,7 +479,7 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
           ok: true,
           json: async () => ({
             success: true,
-            data: [{ result: { renter: "0xaaaa", receiver: "0xbbbb" } }],
+            data: [{ result: { renter: OTHER_A_HEX, receiver: OTHER_B_HEX } }],
             meta: {
               fingerprint: "page2fp",
               links: {
@@ -488,7 +493,7 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
         ok: true,
         json: async () => ({
           success: true,
-          data: [{ result: { renter: "0x1111", receiver: "0x2222" } }],
+          data: [{ result: { renter: RENTER_HEX, receiver: RECEIVER_HEX } }],
           meta: {},
         }),
       };
@@ -526,25 +531,68 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(validEmpty.total).toBe(0);
     expect(calls).toHaveLength(1);
 
-    // Case 1b: paginated mainnet backend response with total > orders.length marks complete=false, hasMore=true
-    globalThis.fetch = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({
-        code: 0,
-        data: {
-          total: 25,
-          receiverTotal: 0,
-          orders: Array.from({ length: 10 }, (_, i) => ({ renter: RENTER, receiver: `${RECEIVER}_${i}` })),
-          receiverOrders: [],
-        },
-      }),
-    })) as any;
-    const pagedMainnet = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet");
-    expect(pagedMainnet.source).toBe("backend-api");
-    expect(pagedMainnet.total).toBe(25);
-    expect(pagedMainnet.complete).toBe(false);
-    expect(pagedMainnet.completeness).toBe("incomplete");
-    expect((pagedMainnet as any).hasMore).toBe(true);
+    // Case 1b: paginated mainnet backend response reports hasMore=true on page 0 and hasMore=false on the final page (and past end)
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("page=2")) {
+        return {
+          ok: true,
+          json: async () => ({
+            code: 0,
+            data: {
+              total: 25,
+              receiverTotal: 0,
+              orders: Array.from({ length: 5 }, (_, i) => ({ renter: RENTER, receiver: `${RECEIVER}_last_${i}` })),
+              receiverOrders: [],
+            },
+          }),
+        };
+      }
+      if (u.includes("page=3")) {
+        return {
+          ok: true,
+          json: async () => ({
+            code: 0,
+            data: {
+              total: 25,
+              receiverTotal: 0,
+              orders: [],
+              receiverOrders: [],
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: {
+            total: 25,
+            receiverTotal: 0,
+            orders: Array.from({ length: 10 }, (_, i) => ({ renter: RENTER, receiver: `${RECEIVER}_${i}` })),
+            receiverOrders: [],
+          },
+        }),
+      };
+    }) as any;
+    const pagedFirst = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet");
+    expect(pagedFirst.source).toBe("backend-api");
+    expect(pagedFirst.total).toBe(25);
+    expect(pagedFirst.complete).toBe(false);
+    expect(pagedFirst.completeness).toBe("incomplete");
+    expect((pagedFirst as any).hasMore).toBe(true);
+
+    const pagedLast = await getUserRentalOrders(RENTER, "renter", 2, 10, "mainnet");
+    expect(pagedLast.source).toBe("backend-api");
+    expect(pagedLast.total).toBe(25);
+    expect(pagedLast.orders).toHaveLength(5);
+    expect(pagedLast.complete).toBe(false);
+    expect((pagedLast as any).hasMore).toBe(false);
+
+    const pagedPastEnd = await getUserRentalOrders(RENTER, "renter", 3, 10, "mainnet");
+    expect(pagedPastEnd.source).toBe("backend-api");
+    expect(pagedPastEnd.orders).toHaveLength(0);
+    expect((pagedPastEnd as any).hasMore).toBe(false);
 
     // Case 2: malformed backend response (missing orders arrays) falls back to event scan and preserves incomplete status (never overwrites with total=0)
     globalThis.fetch = vi.fn(async (url: any) => {
@@ -556,7 +604,7 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
         ok: true,
         json: async () => ({
           success: true,
-          data: [{ result: { renter: "0xaaaa", receiver: "0xbbbb" } }],
+          data: [{ result: { renter: OTHER_A_HEX, receiver: OTHER_B_HEX } }],
           meta: { fingerprint: "moreEventsFp" },
         }),
       };
@@ -603,7 +651,7 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
       ok: true,
       json: async () => ({
         success: true,
-        data: [{ result: { renter: "0x1111", receiver: "0x2222" } }],
+        data: [{ result: { renter: RENTER_HEX, receiver: RECEIVER_HEX } }],
         meta: {},
       }),
     })) as any;
@@ -641,6 +689,32 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(resumedEmptyFinal.complete).toBe(false);
     expect(resumedEmptyFinal.total).toBeNull();
     expect(resumedEmptyFinal.scannedOrderCount).toBe(0);
+  });
+
+  it("never reports complete=true or total=0 when RentResource events are malformed or unparseable", async () => {
+    mockGetTronWeb.mockReturnValue(makeTronWeb(() => pad3Words(0, 0, 0)));
+
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: [
+          { result: { renter: RENTER_HEX } }, // missing receiver
+          { result: { renter: "not-a-valid-hex", receiver: RECEIVER_HEX } }, // invalid hex
+          null,
+        ],
+        meta: {},
+      }),
+    })) as any;
+
+    const res = await getUserRentalOrders(RENTER, "all", 0, 10, "nile");
+    expect(res.source).toBe("on-chain-event-scan");
+    expect(res.complete).toBe(false);
+    expect(res.completeness).toBe("incomplete");
+    expect(res.total).toBeNull();
+    expect(res.receiverTotal).toBeNull();
+    expect((res as any).unverifiedEvents).toBe(3);
+    expect(res.warning).toMatch(/malformed or unparseable/i);
   });
 
   it("rejects cross-origin eventCursor URLs and throws instead of returning total=0 when both backend API and event scan fail", async () => {
@@ -821,13 +895,16 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     // 2. Rate doubles between preview and execution -> MUST abort BEFORE safeSend
     activeRateMantissa = 40_000_000_000n;
     await expect(
-      rentEnergy(RECEIVER, 100000, 7200, "mainnet", { maxPrepaymentTrx: confirmedCap }),
+      rentEnergy(RECEIVER, 100000, 7200, "mainnet", { maxPrepaymentTrx: confirmedCap, expectedIsRenewal: true }),
     ).rejects.toThrow(/exceeds confirmed maxPrepaymentTrx/);
     expect(mockSafeSend).not.toHaveBeenCalled();
 
     // 3. When rate is back within confirmed cap, execution proceeds and reports durations cleanly
     activeRateMantissa = 20_000_000_000n;
-    const result = await rentEnergy(RECEIVER, 100000, 7200, "mainnet", { maxPrepaymentTrx: confirmedCap });
+    const result = await rentEnergy(RECEIVER, 100000, 7200, "mainnet", {
+      maxPrepaymentTrx: confirmedCap,
+      expectedIsRenewal: true,
+    });
     expect(mockSafeSend).toHaveBeenCalledTimes(1);
     expect(result.isRenewal).toBe(true);
     expect(result.existingRemainingSeconds).toBe(36000);
@@ -837,7 +914,49 @@ describe("JL-068: additive renewal durationHours contract across preview and exe
     expect(result.maxPrepaymentTrx).toBe(confirmedCap);
     expect(result.txId).toBe("tx_renewal_123");
 
+    // 4. If an active order closes between preview and execution, expectedIsRenewal=true MUST abort
+    //    even when the new-rental price would be well below maxPrepaymentTrx (never convert renewal -> new rental)
+    mockSafeSend.mockClear();
+    const closedOrderTronWeb = makeTronWeb((selector) => {
+      if (selector === "getRentInfo(address,address,uint256)") return pad3Words(0, 1, 0);
+      if (selector === "rentals(address,address,uint256)") return pad3Words(0, 0, 1);
+      if (selector === "liquidateThreshold()") return padUint(86400);
+      if (selector === "feeRatio()") return padUint(10_000_000_000_000_000n);
+      if (selector === "minFee()") return padUint(20_000_000);
+      if (selector === "totalDelegatedOfType(uint256)") return padUint(100_000_000_000n);
+      if (selector === "totalFrozenOfType(uint256)") return padUint(500_000_000_000n);
+      if (selector === "maxRentableOfType(uint256)") return padUint(200_000_000_000n);
+      if (selector === "rentPaused(uint256)") return padUint(0);
+      if (selector === "usageChargeRatio()") return padUint(500_000_000_000_000_000n);
+      if (selector === "_rentalRate(uint256,uint256)") return padUint(20_000_000_000n);
+      if (selector === "_stableRate(uint256)") return padUint(20_000_000_000n);
+      return null;
+    });
+    mockGetTronWeb.mockReturnValue(closedOrderTronWeb);
+    mockGetSigningClient.mockResolvedValue(closedOrderTronWeb);
+
+    await expect(
+      rentEnergy(RECEIVER, 300000, 43200, "mainnet", {
+        maxPrepaymentTrx: 10000,
+        expectedIsRenewal: true,
+      }),
+    ).rejects.toThrow(/Expected an active rental to renew/);
+    expect(mockSafeSend).not.toHaveBeenCalled();
+
+    // 5. Conversely, if expectedIsRenewal=false (new rental) but an active rental exists on-chain, MUST abort
+    mockGetTronWeb.mockReturnValue(tronWeb);
+    mockGetSigningClient.mockResolvedValue(tronWeb);
+    await expect(
+      rentEnergy(RECEIVER, 300000, 43200, "mainnet", {
+        maxPrepaymentTrx: 10000,
+        expectedIsRenewal: false,
+      }),
+    ).rejects.toThrow(/Expected a new rental/);
+    expect(mockSafeSend).not.toHaveBeenCalled();
+
     // Renewal below minimum 50,000 energy must reject at service layer too
-    await expect(rentEnergy(RECEIVER, 10000, 0, "mainnet", { maxPrepaymentTrx: 1000 })).rejects.toThrow(/50,000/);
+    await expect(
+      rentEnergy(RECEIVER, 10000, 0, "mainnet", { maxPrepaymentTrx: 1000, expectedIsRenewal: true }),
+    ).rejects.toThrow(/50,000/);
   });
 });
