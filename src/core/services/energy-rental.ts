@@ -1194,6 +1194,41 @@ export async function getUserRentalOrders(
   let apiError: string | undefined;
   const normalizedCursor = typeof options.cursor === "string" ? options.cursor.trim() : "";
 
+  // Parse internal pagination cursors used to keep multi-page event-scan queries pinned to
+  // `on-chain-event-scan` and bounded by `pageSize` without switching sources or dropping orders:
+  // - `scan-page:<N>` -> offset page N of a complete event scan
+  // - `slice-offset:<offset>:<underlyingCursor>` -> sub-page slice within an incomplete event scan
+  let scanPageFromCursor: number | null = null;
+  let sliceOffsetFromCursor = 0;
+  let effectiveEventCursor: string | undefined = normalizedCursor || undefined;
+
+  if (normalizedCursor.startsWith("scan-page:")) {
+    const match = /^scan-page:(\d+)$/.exec(normalizedCursor);
+    if (!match) {
+      throw new Error("Invalid eventCursor: malformed scan-page cursor");
+    }
+    const parsedPage = Number(match[1]);
+    if (!Number.isSafeInteger(parsedPage) || parsedPage < 0) {
+      throw new Error("Invalid eventCursor: scan-page index must be a non-negative integer");
+    }
+    if (page !== 0 && page !== parsedPage) {
+      throw new Error(`Conflicting page (${page}) and eventCursor (${normalizedCursor})`);
+    }
+    scanPageFromCursor = parsedPage;
+    effectiveEventCursor = undefined;
+  } else if (normalizedCursor.startsWith("slice-offset:")) {
+    const match = /^slice-offset:([1-9]\d*):(.*)$/.exec(normalizedCursor);
+    if (!match) {
+      throw new Error("Invalid eventCursor: malformed slice-offset cursor");
+    }
+    const parsedOffset = Number(match[1]);
+    if (!Number.isSafeInteger(parsedOffset) || parsedOffset <= 0) {
+      throw new Error("Invalid eventCursor: slice-offset must be a positive integer");
+    }
+    sliceOffsetFromCursor = parsedOffset;
+    effectiveEventCursor = match[2].trim() || undefined;
+  }
+
   if (!normalizedCursor && !isNileNetwork(network)) {
     const apiHost = getApiHost(network);
     const params = new URLSearchParams({
@@ -1423,6 +1458,17 @@ export async function getUserRentalOrders(
       };
     } catch (error: any) {
       apiError = error?.message || String(error);
+      // Never switch from backend-api to on-chain-event-scan mid-pagination (page > 0):
+      // backend `orderBy` ordering differs from deterministic event-scan ordering, so offset slicing
+      // on a different source would duplicate orders already seen on earlier pages and omit others.
+      if (page > 0) {
+        throw new Error(
+          `Failed to load user energy rental orders page ${page} on ${network}: backend API failed (${apiError}); ` +
+          `refusing to switch to on-chain event scan mid-pagination because sort order differs and offset slicing ` +
+          `would duplicate or omit orders. Retry when the backend API recovers, or restart from page=0 ` +
+          `(or continue an event-scan sequence via eventCursor).`,
+        );
+      }
       logEnergyRentalFallback(`Rental order API unavailable (${apiError}); trying paginated on-chain discovery.`);
     }
   }
@@ -1430,7 +1476,7 @@ export async function getUserRentalOrders(
   // Fallback / Nile / Resumed cursor: paginated scan of contract events to discover active orders
   const eventOrders = await getOrdersFromContractEvents(address, network, {
     ...options,
-    cursor: normalizedCursor || undefined,
+    cursor: effectiveEventCursor,
   });
 
   if (eventOrders.completeness === "unknown") {
@@ -1451,8 +1497,9 @@ export async function getUserRentalOrders(
   const filteredReceiverOrders =
     type === "renter" ? [] : [...eventOrders.receiverOrders].sort(compareOrderPairs);
 
-  if (eventOrders.complete) {
-    const start = page * pageSize;
+  if (eventOrders.complete && sliceOffsetFromCursor === 0) {
+    const effectivePage = scanPageFromCursor ?? page;
+    const start = effectivePage * pageSize;
     const end = start + pageSize;
     const pagedRenterOrders = filteredRenterOrders.slice(start, end);
     const pagedReceiverOrders = filteredReceiverOrders.slice(start, end);
@@ -1466,7 +1513,7 @@ export async function getUserRentalOrders(
         : type === "receiver"
           ? hasMoreReceiver
           : hasMoreRenter || hasMoreReceiver;
-    const isCompleteSinglePage = page === 0 && !hasMore;
+    const isCompleteSinglePage = effectivePage === 0 && !hasMore;
 
     return {
       total,
@@ -1478,20 +1525,23 @@ export async function getUserRentalOrders(
       completeness: (isCompleteSinglePage ? "complete" : "incomplete") as DataCompleteness,
       eventScanComplete: true,
       hasMore,
-      page,
+      page: effectivePage,
       pageSize,
       isResumedSlice: false,
       reachedEnd: true,
-      cursor: null,
+      // Emit a pinned `scan-page:<N>` cursor when more pages remain so mainnet callers can fetch
+      // subsequent pages directly from `on-chain-event-scan` without switching back to `backend-api`.
+      cursor: hasMore ? `scan-page:${effectivePage + 1}` : null,
       pagesScanned: eventOrders.pagesScanned,
       unverifiedEvents: 0,
       unverifiedPairs: 0,
     };
   }
 
-  // An incomplete event scan without eventCursor cannot be deterministically sliced by offset `page > 0`;
+  // An incomplete event scan without a continuation cursor cannot be deterministically sliced by offset `page > 0`;
   // never repeat page 0's partial results on subsequent offset pages.
-  if (!normalizedCursor && page > 0) {
+  const effectiveIncompletePage = scanPageFromCursor ?? page;
+  if (sliceOffsetFromCursor === 0 && !effectiveEventCursor && effectiveIncompletePage > 0) {
     return {
       total: null,
       receiverTotal: null,
@@ -1504,7 +1554,7 @@ export async function getUserRentalOrders(
       completeness: "incomplete" as DataCompleteness,
       eventScanComplete: false,
       hasMore: Boolean(eventOrders.cursor),
-      page,
+      page: effectiveIncompletePage,
       pageSize,
       isResumedSlice: false,
       reachedEnd: eventOrders.reachedEnd,
@@ -1515,40 +1565,59 @@ export async function getUserRentalOrders(
       ...(eventOrders.unverifiedPairAddresses ? { unverifiedPairAddresses: eventOrders.unverifiedPairAddresses } : {}),
       ...(eventOrders.error ? { scanError: eventOrders.error } : {}),
       warning:
-        `On-chain event scan did not complete, so offset pagination (page=${page}) cannot be applied without duplicating page 0 results. ` +
+        `On-chain event scan did not complete, so offset pagination (page=${effectiveIncompletePage}) cannot be applied without duplicating page 0 results. ` +
         `Restart from page=0 and paginate with eventCursor, or query get_energy_rent_info directly for known counterparties.`,
     };
   }
 
-  const warning = eventOrders.resumedFromCursor
-    ? eventOrders.reachedEnd
-      ? "Resumed from eventCursor and reached the end of the event stream. Results cover only the slice starting at eventCursor (total/receiverTotal are null); merge with earlier slices to determine global totals."
-      : eventOrders.cursor
-        ? "Resumed from eventCursor and scan did not reach the end or encountered unverified events/pairs. Results cover only a partial slice (total/receiverTotal are null); pass cursor to continue and merge all slices."
-        : `Resumed from eventCursor and scan ended prematurely (${eventOrders.error || "unverified events/pairs"}); results cover only a partial slice (total/receiverTotal are null). Query get_energy_rent_info directly for known counterparties.`
-    : eventOrders.unverifiedEvents > 0
-      ? `On-chain event scan encountered ${eventOrders.unverifiedEvents} malformed or unparseable RentResource event(s) that could not be verified; cannot determine global totals or conclude there are no active orders. Query get_energy_rent_info directly for known counterparties.`
-      : eventOrders.cursor
-        ? "On-chain event scan did not complete all pages or could not verify every candidate pair; cannot determine global totals or conclude there are no other active orders. Pass eventCursor to continue scanning or query get_energy_rent_info directly."
-        : `On-chain event scan could not verify completeness (${eventOrders.error || "unverified candidate pairs"}); cannot determine global totals or conclude there are no other active orders. Query get_energy_rent_info directly for known counterparties.`;
+  // Bound returned arrays strictly to `pageSize` even on incomplete/resumed event scans.
+  // When the scanned window contains more items than fit in `pageSize`, emit a `slice-offset:` cursor
+  // so subsequent calls retrieve the remaining items in this window before advancing to TronGrid's next cursor.
+  const sliceStart = sliceOffsetFromCursor;
+  const sliceEnd = sliceStart + pageSize;
+  const pagedRenterSlice = filteredRenterOrders.slice(sliceStart, sliceEnd);
+  const pagedReceiverSlice = filteredReceiverOrders.slice(sliceStart, sliceEnd);
+  const hasMoreInSlice =
+    (type !== "receiver" && sliceEnd < filteredRenterOrders.length) ||
+    (type !== "renter" && sliceEnd < filteredReceiverOrders.length);
+  const nextSliceCursor = hasMoreInSlice
+    ? `slice-offset:${sliceEnd}:${effectiveEventCursor ?? ""}`
+    : eventOrders.cursor;
+  const isResumedSlice = eventOrders.resumedFromCursor || sliceOffsetFromCursor > 0;
+  const reachedEnd = !hasMoreInSlice && eventOrders.reachedEnd;
+
+  const warning = hasMoreInSlice
+    ? `On-chain event scan window returned more active orders than pageSize (${pageSize}); results were bounded to pageSize. Pass cursor (${nextSliceCursor}) to fetch remaining orders from this window before advancing to later events.`
+    : isResumedSlice
+      ? reachedEnd
+        ? "Resumed from eventCursor and reached the end of the event stream. Results cover only the slice starting at eventCursor (total/receiverTotal are null); merge with earlier slices to determine global totals."
+        : nextSliceCursor
+          ? "Resumed from eventCursor and scan did not reach the end or encountered unverified events/pairs. Results cover only a partial slice (total/receiverTotal are null); pass cursor to continue and merge all slices."
+          : `Resumed from eventCursor and scan ended prematurely (${eventOrders.error || "unverified events/pairs"}); results cover only a partial slice (total/receiverTotal are null). Query get_energy_rent_info directly for known counterparties.`
+      : eventOrders.unverifiedEvents > 0
+        ? `On-chain event scan encountered ${eventOrders.unverifiedEvents} malformed or unparseable RentResource event(s) that could not be verified; cannot determine global totals or conclude there are no active orders. Query get_energy_rent_info directly for known counterparties.`
+        : nextSliceCursor
+          ? "On-chain event scan did not complete all pages or could not verify every candidate pair; cannot determine global totals or conclude there are no other active orders. Pass eventCursor to continue scanning or query get_energy_rent_info directly."
+          : `On-chain event scan could not verify completeness (${eventOrders.error || "unverified candidate pairs"}); cannot determine global totals or conclude there are no other active orders. Query get_energy_rent_info directly for known counterparties.`;
 
   return {
     total: null,
     receiverTotal: null,
     scannedOrderCount: filteredRenterOrders.length,
     scannedReceiverOrderCount: filteredReceiverOrders.length,
-    orders: filteredRenterOrders,
-    receiverOrders: filteredReceiverOrders,
+    orders: pagedRenterSlice,
+    receiverOrders: pagedReceiverSlice,
     source: "on-chain-event-scan" as const,
     complete: false,
     completeness: "incomplete" as DataCompleteness,
-    eventScanComplete: false,
-    hasMore: Boolean(eventOrders.cursor),
+    eventScanComplete: eventOrders.complete,
+    hasMore: Boolean(nextSliceCursor),
+    ...(hasMoreInSlice ? { truncatedInSlice: true } : {}),
     page,
     pageSize,
-    isResumedSlice: eventOrders.resumedFromCursor,
-    reachedEnd: eventOrders.reachedEnd,
-    cursor: eventOrders.cursor,
+    isResumedSlice,
+    reachedEnd,
+    cursor: nextSliceCursor,
     pagesScanned: eventOrders.pagesScanned,
     unverifiedEvents: eventOrders.unverifiedEvents,
     unverifiedPairs: eventOrders.unverifiedPairs,

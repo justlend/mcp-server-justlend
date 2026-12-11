@@ -1203,6 +1203,137 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(incompleteP1.orders).toHaveLength(0);
     expect(incompleteP1.cursor).toBe("more_events_fp");
     expect(incompleteP1.warning).toMatch(/eventCursor/i);
+
+    // Incomplete event scan returning MORE orders than pageSize MUST bound results to pageSize
+    // and emit a `slice-offset:` cursor so remaining orders in the window are delivered before advancing to TronGrid's cursor
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("fingerprint=fp_page2")) {
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: [],
+            meta: {},
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: [
+            { result: { renter: RENTER_HEX, receiver: R1_HEX } },
+            { result: { renter: RENTER_HEX, receiver: R2_HEX } },
+            { result: { renter: RENTER_HEX, receiver: R3_HEX } },
+          ],
+          meta: { fingerprint: "fp_page2" },
+        }),
+      };
+    }) as any;
+
+    const boundedFirst = await getUserRentalOrders(RENTER, "renter", 0, 2, "nile", { maxPages: 1 });
+    expect(boundedFirst.source).toBe("on-chain-event-scan");
+    expect(boundedFirst.complete).toBe(false);
+    expect(boundedFirst.total).toBeNull();
+    expect(boundedFirst.orders).toHaveLength(2); // strictly bounded to pageSize=2
+    expect((boundedFirst as any).truncatedInSlice).toBe(true);
+    expect((boundedFirst as any).hasMore).toBe(true);
+    expect(boundedFirst.cursor).toBe("slice-offset:2:");
+
+    const boundedSecond = await getUserRentalOrders(RENTER, "renter", 0, 2, "nile", {
+      maxPages: 1,
+      cursor: boundedFirst.cursor!,
+    });
+    expect(boundedSecond.orders).toHaveLength(1);
+    expect((boundedSecond as any).isResumedSlice).toBe(true);
+    expect(boundedSecond.cursor).toBe("fp_page2"); // now advances to TronGrid's next cursor
+    expect(new Set([...boundedFirst.orders, ...boundedSecond.orders].map((o: any) => o.receiver))).toEqual(
+      new Set([R1, R2, R3]),
+    );
+
+    // Mid-pagination source switch on mainnet: if backend API succeeded on page 0 and FAILS on page 1,
+    // MUST throw instead of silently switching to event scan (different sort order would duplicate/omit orders)
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("/strx/rent/allOrderList")) {
+        if (u.includes("page=0")) {
+          return {
+            ok: true,
+            json: async () => ({
+              code: 0,
+              data: {
+                total: 2,
+                receiverTotal: 0,
+                orders: [{ renter: RENTER, receiver: R1 }], // newest-first backend ordering
+                receiverOrders: [],
+              },
+            }),
+          };
+        }
+        throw new Error("backend API 503 on page 1");
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: [
+            { result: { renter: RENTER_HEX, receiver: R1_HEX } },
+            { result: { renter: RENTER_HEX, receiver: R3_HEX } },
+          ],
+          meta: {},
+        }),
+      };
+    }) as any;
+
+    const mainnetBackendP0 = await getUserRentalOrders(RENTER, "renter", 0, 1, "mainnet");
+    expect(mainnetBackendP0.source).toBe("backend-api");
+    expect(mainnetBackendP0.orders).toHaveLength(1);
+    expect((mainnetBackendP0 as any).hasMore).toBe(true);
+
+    await expect(getUserRentalOrders(RENTER, "renter", 1, 1, "mainnet")).rejects.toThrow(
+      /refusing to switch to on-chain event scan mid-pagination/i,
+    );
+
+    // Conversely, if mainnet backend is already down on page 0, the event scan emits a pinned `scan-page:1` cursor
+    // so page 1 stays pinned to `on-chain-event-scan` even if backend recovers mid-pagination (zero duplicates/omissions)
+    let backendRecovered = false;
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("/strx/rent/allOrderList")) {
+        if (!backendRecovered) throw new Error("backend API down on page 0");
+        throw new Error("should NOT switch back to backend-api when scan-page cursor is passed");
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: [
+            { result: { renter: RENTER_HEX, receiver: R1_HEX } },
+            { result: { renter: RENTER_HEX, receiver: R3_HEX } },
+          ],
+          meta: {},
+        }),
+      };
+    }) as any;
+
+    const fallbackP0 = await getUserRentalOrders(RENTER, "renter", 0, 1, "mainnet");
+    expect(fallbackP0.source).toBe("on-chain-event-scan");
+    expect(fallbackP0.orders).toHaveLength(1);
+    expect((fallbackP0 as any).hasMore).toBe(true);
+    expect(fallbackP0.cursor).toBe("scan-page:1");
+
+    backendRecovered = true;
+    const fallbackP1 = await getUserRentalOrders(RENTER, "renter", 1, 1, "mainnet", {
+      cursor: fallbackP0.cursor!,
+    });
+    expect(fallbackP1.source).toBe("on-chain-event-scan");
+    expect(fallbackP1.orders).toHaveLength(1);
+    expect((fallbackP1 as any).hasMore).toBe(false);
+    expect(fallbackP1.cursor).toBeNull();
+    expect(new Set([...fallbackP0.orders, ...fallbackP1.orders].map((o: any) => o.receiver))).toEqual(
+      new Set([R1, R3]),
+    );
   });
 
   it("rejects cross-origin eventCursor URLs and throws instead of returning total=0 when both backend API and event scan fail", async () => {
