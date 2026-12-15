@@ -1267,13 +1267,23 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
       cursor: boundedFirst.cursor!,
     });
     // Must NOT re-fetch TronGrid page 1 (zero drift risk) and must still deliver the 3rd order, then advance to fp_page2
+    // via an `evtcur:v1:` cursor that remembers already-emitted pairs for cross-batch deduplication.
     expect(tronGridFetchCount).toBe(1);
     expect(boundedSecond.orders).toHaveLength(1);
     expect((boundedSecond as any).isResumedSlice).toBe(true);
-    expect(boundedSecond.cursor).toBe("fp_page2");
+    expect(boundedSecond.cursor).toMatch(/^evtcur:v1:/);
     expect(new Set([...boundedFirst.orders, ...boundedSecond.orders].map((o: any) => o.receiver))).toEqual(
       new Set([R1, R2, R3]),
     );
+
+    const boundedThird = await getUserRentalOrders(RENTER, "renter", 0, 2, "nile", {
+      maxPages: 1,
+      cursor: boundedSecond.cursor!,
+    });
+    expect(tronGridFetchCount).toBe(2);
+    expect(boundedThird.orders).toHaveLength(0);
+    expect((boundedThird as any).reachedEnd).toBe(true);
+    expect(boundedThird.cursor).toBeNull();
 
     // Continuation call omitting optional `pageSize` (defaults to 10 after an initial pageSize=1 call)
     // MUST deliver all remaining orders instead of silently skipping them via page * defaultPageSize
@@ -1511,6 +1521,219 @@ describe("JL-067: getUserRentalOrders paginated event fallback, completeness & r
     expect(new Set([...fallbackP0.orders, ...fallbackP1.orders].map((o: any) => o.receiver))).toEqual(
       new Set([R1, R3]),
     );
+  });
+
+  it("treats invalid or missing backend pagination totals (e.g. -1, non-numeric, null) with empty lists as incomplete instead of total=0, complete=true", async () => {
+    mockGetTronWeb.mockReturnValue(makeTronWeb(() => pad3Words(0, 0, 0)));
+
+    for (const badTotal of [-1, "abc", "", null, 1.5, NaN, undefined]) {
+      globalThis.fetch = vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: {
+            ...(badTotal !== undefined ? { total: badTotal } : {}),
+            receiverTotal: 0,
+            orders: [],
+            receiverOrders: [],
+          },
+        }),
+      })) as any;
+
+      const allRes = await getUserRentalOrders(RENTER, "all", 0, 10, "mainnet");
+      expect(allRes.source).toBe("backend-api");
+      expect(allRes.complete).toBe(false);
+      expect(allRes.completeness).toBe("incomplete");
+      expect(allRes.total).toBeNull();
+      expect(allRes.receiverTotal).toBeNull();
+      expect((allRes as any).selfRentalsMerged).toBe(false);
+      expect((allRes as any).warning).toMatch(/missing or invalid pagination total/i);
+
+      const renterRes = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet");
+      expect(renterRes.source).toBe("backend-api");
+      expect(renterRes.complete).toBe(false);
+      expect(renterRes.completeness).toBe("incomplete");
+      expect(renterRes.total).toBeNull();
+      expect((renterRes as any).warning).toMatch(/missing or invalid pagination total/i);
+
+      const receiverRes = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
+      expect(receiverRes.source).toBe("backend-api");
+      expect(receiverRes.complete).toBe(false);
+      expect(receiverRes.completeness).toBe("incomplete");
+      expect(receiverRes.receiverTotal).toBeNull();
+      expect((receiverRes as any).selfRentalsMerged).toBe(false);
+      expect((receiverRes as any).warning).toMatch(/missing or invalid pagination total/i);
+    }
+
+    // Invalid receiverTotal with valid total=0 and empty lists MUST also mark type='all' / type='receiver' incomplete
+    for (const badReceiverTotal of [-1, "not-a-number", null]) {
+      globalThis.fetch = vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: {
+            total: 0,
+            receiverTotal: badReceiverTotal,
+            orders: [],
+            receiverOrders: [],
+          },
+        }),
+      })) as any;
+
+      const allRes = await getUserRentalOrders(RENTER, "all", 0, 10, "mainnet");
+      expect(allRes.complete).toBe(false);
+      expect(allRes.completeness).toBe("incomplete");
+      expect(allRes.total).toBe(0);
+      expect(allRes.receiverTotal).toBeNull();
+      expect((allRes as any).backendReceiverTotal).toBeNull();
+      expect((allRes as any).warning).toMatch(/receiverTotal=/i);
+
+      const receiverRes = await getUserRentalOrders(RENTER, "receiver", 0, 10, "mainnet");
+      expect(receiverRes.complete).toBe(false);
+      expect(receiverRes.completeness).toBe("incomplete");
+      expect(receiverRes.receiverTotal).toBeNull();
+      expect((receiverRes as any).backendReceiverTotal).toBeNull();
+
+      // Explicitly malformed receiverTotal on type='renter' also prevents false complete=true
+      const renterRes = await getUserRentalOrders(RENTER, "renter", 0, 10, "mainnet");
+      expect(renterRes.complete).toBe(false);
+      expect(renterRes.completeness).toBe("incomplete");
+      expect((renterRes as any).warning).toMatch(/receiverTotal=/i);
+    }
+  });
+
+  it("deduplicates repeated (renter, receiver) pairs across TronGrid event cursor batches and validates seen-set cursors", async () => {
+    const R1 = "TU3kjFuhtEo42tsCBtfYUAZxoqQ4yuSLQ5";
+    const R2 = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+    const R3 = "TMwFHYXLJaRUPeW6421aqXL4ZEzPRFGkGT";
+    const R1_HEX = "0x" + "0".repeat(36) + "2222";
+    const R2_HEX = "0x" + "0".repeat(36) + "3333";
+    const R3_HEX = "0x" + "0".repeat(36) + "4444";
+
+    let getRentInfoCalls = 0;
+    const tronWeb = {
+      ...makeTronWeb((selector) => {
+        if (selector === "getRentInfo(address,address,uint256)") {
+          getRentInfoCalls += 1;
+          return pad3Words(100_000_000, 1, 0);
+        }
+        if (selector === "rentals(address,address,uint256)") return pad3Words(2_000_000_000, 100_000_000, 1);
+        return null;
+      }),
+      address: {
+        fromHex: (hex: string) => {
+          const low = hex.toLowerCase();
+          if (low.endsWith("1111")) return RENTER;
+          if (low.endsWith("2222")) return R1;
+          if (low.endsWith("3333")) return R2;
+          if (low.endsWith("4444")) return R3;
+          return OTHER;
+        },
+      },
+    };
+    mockGetTronWeb.mockReturnValue(tronWeb);
+
+    // Batch 1 (page 1) discovers R1 + self-rental (RENTER, RENTER) and stops at maxPages=1 with fingerprint=fp_batch2.
+    // Batch 2 (page 2) contains older renewal events for BOTH R1 and self-rental (RENTER, RENTER), plus a new order R2,
+    // and stops with fingerprint=fp_batch3.
+    // Batch 3 (page 3) contains only a repeated R2 event plus a new order R3 and reaches end of stream.
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes("fingerprint=fp_batch3")) {
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: [
+              { result: { renter: RENTER_HEX, receiver: R2_HEX } }, // duplicate from Batch 2
+              { result: { renter: RENTER_HEX, receiver: R3_HEX } }, // new in Batch 3
+            ],
+            meta: {},
+          }),
+        };
+      }
+      if (u.includes("fingerprint=fp_batch2")) {
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: [
+              { result: { renter: RENTER_HEX, receiver: R1_HEX } }, // duplicate from Batch 1
+              { result: { renter: RENTER_HEX, receiver: RENTER_HEX } }, // duplicate self-rental from Batch 1
+              { result: { renter: RENTER_HEX, receiver: R2_HEX } }, // new in Batch 2
+            ],
+            meta: { fingerprint: "fp_batch3" },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: [
+            { result: { renter: RENTER_HEX, receiver: R1_HEX } },
+            { result: { renter: RENTER_HEX, receiver: RENTER_HEX } },
+          ],
+          meta: { fingerprint: "fp_batch2" },
+        }),
+      };
+    }) as any;
+
+    const batch1 = await getUserRentalOrders(RENTER, "all", 0, 10, "nile", { maxPages: 1 });
+    expect(batch1.orders.map((o: any) => o.receiver).sort()).toEqual([RENTER, R1].sort());
+    expect(batch1.receiverOrders.map((o: any) => o.renter)).toEqual([RENTER]);
+    expect(batch1.cursor).toMatch(/^evtcur:v1:/);
+    expect(getRentInfoCalls).toBe(2); // R1 + self-rental
+
+    const batch2 = await getUserRentalOrders(RENTER, "all", 0, 10, "nile", {
+      maxPages: 1,
+      cursor: batch1.cursor!,
+    });
+    // Must skip R1 and self-rental (already emitted in Batch 1) without re-emitting or re-calling getRentInfo
+    expect(batch2.orders.map((o: any) => o.receiver)).toEqual([R2]);
+    expect(batch2.receiverOrders).toHaveLength(0);
+    expect(batch2.cursor).toMatch(/^evtcur:v1:/);
+    expect(getRentInfoCalls).toBe(3); // only +1 for R2
+
+    const batch3 = await getUserRentalOrders(RENTER, "all", 0, 10, "nile", {
+      maxPages: 1,
+      cursor: batch2.cursor!,
+    });
+    expect(batch3.orders.map((o: any) => o.receiver)).toEqual([R3]);
+    expect(batch3.receiverOrders).toHaveLength(0);
+    expect((batch3 as any).reachedEnd).toBe(true);
+    expect(batch3.cursor).toBeNull();
+    expect(getRentInfoCalls).toBe(4); // only +1 for R3
+
+    // Concatenating all 3 batches has zero duplicates and exact coverage
+    const allRenterReceivers = [...batch1.orders, ...batch2.orders, ...batch3.orders].map((o: any) => o.receiver);
+    expect(allRenterReceivers).toHaveLength(4);
+    expect(new Set(allRenterReceivers)).toEqual(new Set([RENTER, R1, R2, R3]));
+    const allReceiverRenters = [...batch1.receiverOrders, ...batch2.receiverOrders, ...batch3.receiverOrders].map(
+      (o: any) => o.renter,
+    );
+    expect(allReceiverRenters).toEqual([RENTER]);
+
+    // Reject malformed seen-set / empty continuation cursor with next=null
+    const emptyNoNextCursor =
+      "evtcur:v1:" +
+      Buffer.from(
+        JSON.stringify({ v: 1, addr: RENTER, net: "nile", type: "renter", pr: [], pv: [], sr: [R1], sv: [], next: null, done: true, ue: 0, up: 0 }),
+        "utf8",
+      ).toString("base64url");
+    await expect(
+      getUserRentalOrders(RENTER, "renter", 0, 10, "nile", { cursor: emptyNoNextCursor }),
+    ).rejects.toThrow(/no pending items or next event page/i);
+
+    const wrongRoleSeenCursor =
+      "evtcur:v1:" +
+      Buffer.from(
+        JSON.stringify({ v: 1, addr: RENTER, net: "nile", type: "renter", pr: [], pv: [], sr: [], sv: [R1], next: "fp_batch2", done: false, ue: 0, up: 0 }),
+        "utf8",
+      ).toString("base64url");
+    await expect(
+      getUserRentalOrders(RENTER, "renter", 0, 10, "nile", { cursor: wrongRoleSeenCursor }),
+    ).rejects.toThrow(/unexpected receiver pairs/i);
   });
 
   it("rejects cross-origin eventCursor URLs and throws instead of returning total=0 when both backend API and event scan fail", async () => {

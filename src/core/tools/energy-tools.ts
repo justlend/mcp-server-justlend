@@ -435,7 +435,8 @@ export function registerEnergyTools(server: McpServer) {
         "Get a user's energy rental orders from JustLend. Can filter by role: " +
         "'renter' (orders where user is renting out), 'receiver' (orders where user receives energy), or 'all'. " +
         "On Nile, when eventCursor is provided, or when the mainnet backend API fails on page 0, uses paginated on-chain RentResource event scanning and explicitly reports completeness ('complete' | 'incomplete'), hasMore, reachedEnd, isResumedSlice, and the next opaque continuation cursor. " +
-        "Incomplete or resumed event-stream slices report total=null and receiverTotal=null (use scannedOrderCount/scannedReceiverOrderCount and pass cursor as eventCursor to continue without switching data sources or losing orders across pageSize changes).",
+        "Incomplete or resumed event-stream slices (as well as backend responses with missing/invalid pagination totals) report total=null and/or receiverTotal=null with complete=false. " +
+        "Pass cursor verbatim as eventCursor to continue without switching data sources, losing orders across pageSize changes, or duplicating (renter, receiver) pairs across cursor batches; callers merging slices manually (or passing raw TronGrid cursors) should deduplicate by (renter, receiver) per role list.",
       inputSchema: {
         address: tronAddress("Address to query. Default: configured wallet").optional(),
         type: z.enum(["renter", "receiver", "all"]).optional().describe("Filter by role. Default: all"),
