@@ -2,13 +2,13 @@
 
 All notable changes to `@justlend/mcp-server-justlend` are documented here. Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) with [Semantic Versioning](https://semver.org/). Dates are approximate, derived from git history; see the repository log for exact commits.
 
-## [2.0.0] — 2026-12-11
+## [1.1.4] — 2026-12-11
 
-**Theme**: fail-closed energy rental reads, paginated event fallback with explicit completeness, unified additive renewal duration semantics, and mandatory pre-sign confirmation guards on `rent_energy`.
+**Theme**: fail-closed energy rental reads, paginated event fallback with explicit completeness, unified additive renewal duration semantics, and optional pre-sign confirmation guards on `rent_energy`.
 
-### Breaking Changes
+### Added
 
-- **`rent_energy` requires explicit `maxPrepaymentTrx` and `expectedIsRenewal` inputs (`JL-068`)**: callers must first preview via `calculate_energy_rental_price` with `receiverAddress` and forward `rentEnergyParams` (`maxPrepaymentTrx`, `expectedIsRenewal`, and additive `durationHours`) after user confirmation. Legacy `1.1.x` calls omitting `maxPrepaymentTrx` or `expectedIsRenewal` are now rejected before signing so rate spikes or mid-flight order closures cannot silently overcharge or convert a renewal into a new rental.
+- **Optional pre-sign confirmation guards on `rent_energy` (`JL-068`)**: `calculate_energy_rental_price` (when `receiverAddress` is supplied) returns copy-safe `rentEnergyParams` including `maxPrepaymentTrx` and `expectedIsRenewal`, and `rent_energy` accepts optional `maxPrepaymentTrx` and `expectedIsRenewal` inputs (backward-compatible with existing `1.1.x` callers when omitted). When provided, execution aborts before signing if live prepayment exceeds `maxPrepaymentTrx` (exact SUN comparison) or on-chain order existence disagrees with `expectedIsRenewal`.
 
 ### Fixed
 

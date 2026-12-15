@@ -1163,7 +1163,7 @@ describe("Energy Rental Tools", () => {
     );
   });
 
-  it("rent_energy should require maxPrepaymentTrx and expectedIsRenewal, forward them to services.rentEnergy, and support additive renewal durationHours=0", async () => {
+  it("rent_energy should forward optional maxPrepaymentTrx and expectedIsRenewal guards, remain backward-compatible when omitted, and support additive renewal durationHours=0", async () => {
     const result = await callTool("rent_energy", {
       receiverAddress: "TReceiver123",
       energyAmount: 300000,
@@ -1198,36 +1198,50 @@ describe("Energy Rental Tools", () => {
       { maxPrepaymentTrx: 420, expectedIsRenewal: true },
     );
 
-    // Calling rent_energy without maxPrepaymentTrx or expectedIsRenewal must be rejected at both schema and handler layers
+    // Optional guards remain 1.1.x backward-compatible when omitted, while rejecting invalid values
     const rentTool = registeredTools.get("rent_energy");
-    expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(undefined).success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(undefined).success).toBe(true);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse("").success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(null).success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(-1).success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(0).success).toBe(true);
-    expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse(undefined).success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse(undefined).success).toBe(true);
     expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse("true").success).toBe(false);
     expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse(true).success).toBe(true);
     expect(rentTool?.config?.inputSchema?.durationHours?.safeParse("").success).toBe(false);
     expect(rentTool?.config?.inputSchema?.durationHours?.safeParse(null).success).toBe(false);
 
-    const missingCap = await callTool("rent_energy", {
+    const legacyCall = await callTool("rent_energy", {
       receiverAddress: "TReceiver123",
       energyAmount: 300000,
       durationHours: 24,
-      expectedIsRenewal: false,
     });
-    expect(missingCap.isError).toBe(true);
-    expect(getToolOutput(missingCap).error).toMatch(/maxPrepaymentTrx/i);
+    expect(legacyCall.isError).toBeUndefined();
+    expect(services.rentEnergy).toHaveBeenLastCalledWith(
+      "TReceiver123",
+      300000,
+      86400,
+      "mainnet",
+      {},
+    );
 
-    const missingMode = await callTool("rent_energy", {
+    const invalidCap = await callTool("rent_energy", {
       receiverAddress: "TReceiver123",
       energyAmount: 300000,
       durationHours: 24,
-      maxPrepaymentTrx: 850,
+      maxPrepaymentTrx: -5,
     });
-    expect(missingMode.isError).toBe(true);
-    expect(getToolOutput(missingMode).error).toMatch(/expectedIsRenewal/i);
+    expect(invalidCap.isError).toBe(true);
+    expect(getToolOutput(invalidCap).error).toMatch(/maxPrepaymentTrx/i);
+
+    const invalidMode = await callTool("rent_energy", {
+      receiverAddress: "TReceiver123",
+      energyAmount: 300000,
+      durationHours: 24,
+      expectedIsRenewal: "true" as any,
+    });
+    expect(invalidMode.isError).toBe(true);
+    expect(getToolOutput(invalidMode).error).toMatch(/expectedIsRenewal/i);
   });
 
   it("return_energy_rental should call services.returnEnergyRental", async () => {
