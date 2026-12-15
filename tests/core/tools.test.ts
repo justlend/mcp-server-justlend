@@ -1198,18 +1198,37 @@ describe("Energy Rental Tools", () => {
       { maxPrepaymentTrx: 420, expectedIsRenewal: true },
     );
 
-    // Optional guards remain 1.1.x backward-compatible when omitted, while rejecting invalid values
+    // Optional guards remain 1.1.x backward-compatible when omitted, accept valid decimal numeric strings,
+    // and reject empty/whitespace strings, null, booleans, arrays, and negative numbers
+    const priceTool = registeredTools.get("calculate_energy_rental_price");
+    expect(priceTool?.config?.inputSchema?.energyAmount?.safeParse("300000")).toEqual({ success: true, data: 300000 });
+    expect(priceTool?.config?.inputSchema?.durationHours?.safeParse("2")).toEqual({ success: true, data: 2 });
+    expect(priceTool?.config?.inputSchema?.durationHours?.safeParse("0")).toEqual({ success: true, data: 0 });
+    expect(priceTool?.config?.inputSchema?.energyAmount?.safeParse("").success).toBe(false);
+    expect(priceTool?.config?.inputSchema?.durationHours?.safeParse("").success).toBe(false);
+    expect(priceTool?.config?.inputSchema?.durationHours?.safeParse(null).success).toBe(false);
+    expect(priceTool?.config?.inputSchema?.durationHours?.safeParse(false).success).toBe(false);
+    expect(priceTool?.config?.inputSchema?.durationHours?.safeParse([]).success).toBe(false);
+
     const rentTool = registeredTools.get("rent_energy");
+    expect(rentTool?.config?.inputSchema?.energyAmount?.safeParse("300000")).toEqual({ success: true, data: 300000 });
+    expect(rentTool?.config?.inputSchema?.durationHours?.safeParse("2")).toEqual({ success: true, data: 2 });
+    expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse("850.5")).toEqual({ success: true, data: 850.5 });
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(undefined).success).toBe(true);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse("").success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse("   ").success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(null).success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(false).success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse([]).success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(-1).success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse("-1").success).toBe(false);
     expect(rentTool?.config?.inputSchema?.maxPrepaymentTrx?.safeParse(0).success).toBe(true);
     expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse(undefined).success).toBe(true);
     expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse("true").success).toBe(false);
     expect(rentTool?.config?.inputSchema?.expectedIsRenewal?.safeParse(true).success).toBe(true);
     expect(rentTool?.config?.inputSchema?.durationHours?.safeParse("").success).toBe(false);
     expect(rentTool?.config?.inputSchema?.durationHours?.safeParse(null).success).toBe(false);
+    expect(rentTool?.config?.inputSchema?.durationHours?.safeParse(false).success).toBe(false);
 
     const legacyCall = await callTool("rent_energy", {
       receiverAddress: "TReceiver123",

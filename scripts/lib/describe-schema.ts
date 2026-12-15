@@ -28,7 +28,7 @@ export function describeField(zt: z.ZodType): {
     const item = z.toJSONSchema(t.element, { io: "input" });
     type = `${item.type === "integer" ? "number" : item.type ?? "any"}[]`;
   }
-  if (t instanceof z.ZodNumber) {
+  if (t instanceof z.ZodNumber || type === "number") {
     const bounds = [
       schema.minimum != null ? `min ${schema.minimum}` : null,
       schema.exclusiveMinimum != null ? `> ${schema.exclusiveMinimum}` : null,
