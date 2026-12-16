@@ -126,6 +126,12 @@ export interface SafeSendParams {
   args?: any[];
   callValue?: string | number | bigint;
   feeLimit?: number;
+  /**
+   * Optional pre-sign guard executed immediately before `signTransactionWithWallet`
+   * (after simulation, resource checks, and unsigned tx construction). If it throws,
+   * signing and broadcast are aborted and the error propagates directly.
+   */
+  beforeSign?: () => Promise<void>;
 }
 
 /**
@@ -239,6 +245,7 @@ export async function safeSend(
   }
 
   // 3. Pre-flight checks passed, build and send the transaction
+  let beforeSignFailed = false;
   try {
     const normalizedAbi = parseABI(params.abi);
     const candidates = normalizedAbi.filter(
@@ -293,11 +300,22 @@ export async function safeSend(
     );
 
     const description = buildTransactionDescription(params, signature, typedParams, network, simulationDegraded);
+    if (params.beforeSign) {
+      try {
+        await params.beforeSign();
+      } catch (preSignError) {
+        beforeSignFailed = true;
+        throw preSignError;
+      }
+    }
     const signed = await signTransactionWithWallet(tx.transaction, description, network);
     const broadcast = (await tronWeb.trx.sendRawTransaction(signed)) as BroadcastResponse;
     const { txID } = resolveBroadcastResult(broadcast, tx.transaction.txID);
     return { txID, message: "Transaction broadcasted successfully" };
   } catch (error: any) {
+    if (beforeSignFailed) {
+      throw error;
+    }
     throw new Error(`Transaction failed during broadcast: ${error.message}`);
   }
 }

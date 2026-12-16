@@ -150,4 +150,39 @@ describe("safeSend — REVERT pre-flight fix", () => {
     expect(signTransactionWithWalletMock.mock.calls[0][1]).toContain("TRecipient00000000000000000000000000");
     expect(signTransactionWithWalletMock.mock.calls[0][1]).toContain("feeLimit=123000000");
   });
+
+  it("executes beforeSign after triggerSmartContract and aborts before signing without broadcast wrapping", async () => {
+    const callOrder: string[] = [];
+    triggerConstantContract.mockResolvedValue({ result: { result: true }, energy_used: 10 });
+    triggerSmartContract.mockImplementation(async () => {
+      callOrder.push("triggerSmartContract");
+      return { transaction: { txID: "unsigned" } };
+    });
+    signTransactionWithWalletMock.mockImplementation(async (tx: any) => {
+      callOrder.push("signTransactionWithWallet");
+      return { ...tx, signature: ["0xsig"] };
+    });
+
+    const { safeSend } = await import("../../../src/core/services/contracts.js");
+
+    await expect(
+      safeSend(
+        {
+          address: "TTokenContract000000000000000000000",
+          abi: ERC20_TRANSFER_ABI,
+          functionName: "transfer",
+          args: ["TRecipient00000000000000000000000000", "123"],
+          beforeSign: async () => {
+            callOrder.push("beforeSign");
+            throw new Error("Order closed before signing");
+          },
+        },
+        "mainnet",
+      ),
+    ).rejects.toThrow(/^Order closed before signing$/);
+
+    expect(callOrder).toEqual(["triggerSmartContract", "beforeSign"]);
+    expect(signTransactionWithWalletMock).not.toHaveBeenCalled();
+    expect(sendRawTransaction).not.toHaveBeenCalled();
+  });
 });
