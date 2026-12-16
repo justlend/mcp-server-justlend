@@ -748,13 +748,14 @@ Consume `structuredContent` when available; older clients may continue parsing t
 **Return Rental Info**
 - **Side effect**: 🟢 Read-only (Safe / Network Read)
 - **annotations**: idempotent: false · openWorld: true
-- **Description**: Get estimated refund info for returning/canceling an energy rental. Shows estimatedRefundTrx (deducting unrecovered energy fee using on-chain usageChargeRatio, matching JustLend app), remaining rent, security deposit, usage rental cost, unrecovered energy, and daily rent cost; marks unverified fields as null (listed in unknownFields) when the backend API or usageChargeRatio is unavailable.
+- **Description**: Get estimated refund info for returning/canceling an energy rental. Shows estimatedRefundTrx (deducting unrecovered energy fee using on-chain usageChargeRatio, matching JustLend app — pass endOrderType='receiver' when the receiver initiates the return), remaining rent, security deposit, usage rental cost, unrecovered energy, and daily rent cost; marks unverified fields as null (listed in unknownFields) when the backend API or usageChargeRatio is unavailable.
 - **Output schema**: common structured envelope v1.0.0 (`schemaVersion`, `tool`, `result`)
 
 | Param | Type | Required | Default | Description |
 |-------|------|:--------:|---------|-------------|
 | `renterAddress` | string (pattern /^T[1-9A-HJ-NP-Za-km-z]{33}$/) | — |  | Renter address. Default: configured wallet |
 | `receiverAddress` | string (pattern /^T[1-9A-HJ-NP-Za-km-z]{33}$/) | ✅ |  | Receiver address |
+| `endOrderType` | enum(renter | receiver) | — |  | Who initiates the return: 'renter' (default, renter ends order) or 'receiver' (receiver ends order) |
 | `network` | string | — |  | Network. Default: mainnet |
 
 ### `rent_energy`

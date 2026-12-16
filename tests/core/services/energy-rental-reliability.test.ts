@@ -386,7 +386,18 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     expect(res.maxPossibleRefundTrx).toBe(150);
     expect(res.estimatedRefundTrx).toBeNull();
     expect(res.usageRental).toBeNull();
-    expect(res.unknownFields).toContain("estimatedRefundTrx");
+    expect(res.usageChargeRatio).toBeNull();
+    expect(res.unknownFields).toEqual(
+      expect.arrayContaining([
+        "rentRemain",
+        "usageRental",
+        "dailyRent",
+        "rentAmount",
+        "unrecoveredEnergyAmount",
+        "usageChargeRatio",
+        "estimatedRefundTrx",
+      ]),
+    );
 
     // Null / array / object / hex securityDeposit/rentRemain MUST NOT coerce to 0 via Number([])===0 or Number(null)===0
     for (const badReturnData of [
@@ -482,13 +493,25 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     expect(thirdParty.estimatedRefundTrx).toBeCloseTo(47.198415 + 232.10964 - expectedThirdPartyFee, 6);
     expect(thirdParty.maxPossibleRefundTrx).toBeCloseTo(279.308055, 6);
 
-    // 2. Self-rental (renter === receiver): adds 10,000 Energy to unrecoveredEnergyAmount (matching EndOrderModal.jsx)
+    // 2. Self-rental (A -> A, A returns): adds 10,000 Energy to unrecoveredEnergyAmount (matching EndOrderModal.jsx)
     const selfRental = await getReturnRentalInfo(RENTER, RENTER, "mainnet");
     expect(selfRental.isEstimateComplete).toBe(true);
     expect(selfRental.unknownFields).toEqual([]);
     const expectedSelfFee = 108.793658 * ((1341057.11932421 + 10_000) / 2000346.17391127) * 0.5;
     expect(selfRental.usageRental).toBeCloseTo(expectedSelfFee, 6);
     expect(selfRental.estimatedRefundTrx).toBeCloseTo(47.198415 + 232.10964 - expectedSelfFee, 6);
+
+    // 2b. Receiver-initiated return (A -> B, B returns): caller IS receiver, so +10,000 Energy applies identically to app
+    const receiverInitiated = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet", "receiver");
+    expect(receiverInitiated.isEstimateComplete).toBe(true);
+    expect(receiverInitiated.unknownFields).toEqual([]);
+    expect(receiverInitiated.usageRental).toBeCloseTo(expectedSelfFee, 6);
+    expect(receiverInitiated.estimatedRefundTrx).toBeCloseTo(47.198415 + 232.10964 - expectedSelfFee, 6);
+    expect(receiverInitiated.estimatedRefundTrx!).toBeLessThan(thirdParty.estimatedRefundTrx!);
+
+    await expect(
+      getReturnRentalInfo(RENTER, RECEIVER, "mainnet", "invalid" as any),
+    ).rejects.toThrow("endOrderType must be 'renter' or 'receiver'");
 
     // 3. Fee capped at securityDeposit + rentRemain (never negative estimatedRefundTrx)
     globalThis.fetch = vi.fn(async () => ({

@@ -504,20 +504,25 @@ export function registerEnergyTools(server: McpServer) {
     {
       description:
         "Get estimated refund info for returning/canceling an energy rental. " +
-        "Shows estimatedRefundTrx (deducting unrecovered energy fee using on-chain usageChargeRatio, matching JustLend app), " +
+        "Shows estimatedRefundTrx (deducting unrecovered energy fee using on-chain usageChargeRatio, matching JustLend app — " +
+        "pass endOrderType='receiver' when the receiver initiates the return), " +
         "remaining rent, security deposit, usage rental cost, unrecovered energy, and daily rent cost; " +
         "marks unverified fields as null (listed in unknownFields) when the backend API or usageChargeRatio is unavailable.",
       inputSchema: {
         renterAddress: tronAddress("Renter address. Default: configured wallet").optional(),
         receiverAddress: tronAddress("Receiver address"),
+        endOrderType: z
+          .enum(["renter", "receiver"])
+          .optional()
+          .describe("Who initiates the return: 'renter' (default, renter ends order) or 'receiver' (receiver ends order)"),
         network: z.string().optional().describe("Network. Default: mainnet"),
       },
       annotations: { title: "Return Rental Info", readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ renterAddress, receiverAddress, network = services.getGlobalNetwork() }) => {
+    async ({ renterAddress, receiverAddress, endOrderType = "renter", network = services.getGlobalNetwork() }) => {
       try {
         const renter = renterAddress || await services.getWalletAddress();
-        const info = await services.getReturnRentalInfo(renter, receiverAddress, network);
+        const info = await services.getReturnRentalInfo(renter, receiverAddress, network, endOrderType);
         return { content: [{ type: "text", text: JSON.stringify(info, null, 2) }] };
       } catch (error: any) {
         return toolError(error);

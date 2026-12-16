@@ -1089,14 +1089,31 @@ describe("Energy Rental Tools", () => {
     expect(services.getRentInfo).toHaveBeenCalled();
   });
 
-  it("get_return_rental_info should return return estimation", async () => {
+  it("get_return_rental_info should return return estimation and forward optional endOrderType", async () => {
     const result = await callTool("get_return_rental_info", {
       receiverAddress: "TReceiver123",
     });
     const output = getToolOutput(result);
     expect(output.securityDeposit).toBe(200);
     expect(output.dailyRent).toBe(86.4);
-    expect(services.getReturnRentalInfo).toHaveBeenCalled();
+    expect(services.getReturnRentalInfo).toHaveBeenLastCalledWith(
+      "TTestWalletAddress123456789012345",
+      "TReceiver123",
+      "mainnet",
+      "renter",
+    );
+
+    await callTool("get_return_rental_info", {
+      renterAddress: "TRenter123",
+      receiverAddress: "TReceiver123",
+      endOrderType: "receiver",
+    });
+    expect(services.getReturnRentalInfo).toHaveBeenLastCalledWith(
+      "TRenter123",
+      "TReceiver123",
+      "mainnet",
+      "receiver",
+    );
   });
 
   it("calculate_energy_rental_price should preview additive renewal duration safely passable to rent_energy", async () => {

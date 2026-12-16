@@ -118,15 +118,20 @@ export async function resolveExistingRentalRemainingSeconds(
  * `usageRental` (unrecovered energy deduction) is computed identically to the JustLend web app:
  *   unrecoveredEnergyFee = dailyRent * (effectiveUnrecoveredEnergy / rentAmount) * usageChargeRatio
  *   estimatedRefundTrx   = rentRemain + securityDeposit - min(unrecoveredEnergyFee, rentRemain + securityDeposit)
- * where self-rentals (`renter === receiver`) add 10,000 Energy to account for the return tx consumption.
+ * where the return initiator being the energy receiver (`endOrderType === "receiver" || renter === receiver`)
+ * adds 10,000 Energy to account for the return tx consumption.
  */
 export async function getReturnRentalInfo(
   renter: string,
   receiver: string,
   network = "mainnet",
+  endOrderType: "renter" | "receiver" = "renter",
 ) {
   validateTronAddress(renter, "renter address");
   validateTronAddress(receiver, "receiver address");
+  if (endOrderType !== "renter" && endOrderType !== "receiver") {
+    throw new Error("endOrderType must be 'renter' or 'receiver'");
+  }
   const onChainInfo = await getRentInfo(renter, receiver, network);
 
   // Nile circuit-breaker: skip the API call
@@ -187,8 +192,8 @@ export async function getReturnRentalInfo(
             unrecoveredEnergyAmount !== null &&
             usageChargeRatio !== null
           ) {
-            const isSelfRental = renter === receiver;
-            const effectiveUnrecoveredEnergy = isSelfRental
+            const callerIsReceiver = endOrderType === "receiver" || renter === receiver;
+            const effectiveUnrecoveredEnergy = callerIsReceiver
               ? unrecoveredEnergyAmount + 10_000
               : unrecoveredEnergyAmount;
 
@@ -255,6 +260,7 @@ export async function getReturnRentalInfo(
       "dailyRent",
       "rentAmount",
       "unrecoveredEnergyAmount",
+      "usageChargeRatio",
       "estimatedRefundTrx",
     ],
     warning:
