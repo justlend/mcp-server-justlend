@@ -409,22 +409,125 @@ describe("JL-069: energy-rental fail-closed reads, strict ABI checks & partial-d
     }
 
     // Partial backend return-info response marks missing breakdown fields null and isEstimateComplete=false
+    // (never claims estimatedRefundTrx = securityDeposit + rentRemain without knowing unrecovered energy deduction)
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
       json: async () => ({
         code: 0,
-        data: { securityDeposit: 100_000_000, rentRemain: 50_000_000 },
+        data: { securityDeposit: "100", rentRemain: "50" },
       }),
     })) as any;
     const partialQuit = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet");
     expect(partialQuit.source).toBe("backend-api");
-    expect(partialQuit.estimatedRefundTrx).toBe(150);
+    expect(partialQuit.securityDeposit).toBe(100);
+    expect(partialQuit.rentRemain).toBe(50);
+    expect(partialQuit.maxPossibleRefundTrx).toBe(150);
+    expect(partialQuit.estimatedRefundTrx).toBeNull();
     expect(partialQuit.usageRental).toBeNull();
     expect(partialQuit.dailyRent).toBeNull();
     expect(partialQuit.isEstimateComplete).toBe(false);
     expect(partialQuit.unknownFields).toEqual(
-      expect.arrayContaining(["usageRental", "dailyRent", "rentAmount", "unrecoveredEnergyAmount"]),
+      expect.arrayContaining([
+        "dailyRent",
+        "rentAmount",
+        "unrecoveredEnergyAmount",
+        "usageChargeRatio",
+        "usageRental",
+        "estimatedRefundTrx",
+      ]),
     );
+  });
+
+  it("getReturnRentalInfo uses live TRX/Energy units and deducts unrecovered energy fee matching app-justlend", async () => {
+    mockGetTronWeb.mockReturnValue(
+      makeTronWeb((selector) => {
+        if (selector === "getRentInfo(address,address,uint256)") return pad3Words(47_198_415, 1, 0);
+        if (selector === "rentals(address,address,uint256)") return pad3Words(206_500_342_384, 47_198_415, 1);
+        // usageChargeRatio = 0.5 (5e17)
+        if (selector === "usageChargeRatio()") return padUint(500_000_000_000_000_000n);
+        return null;
+      }),
+    );
+
+    // Live mainnet /strx/rent/quit shape: TRX for deposit/remain/dailyRent, Energy for rentAmount/unrecoveredEnergyAmount
+    const liveQuitPayload = {
+      code: 0,
+      message: "SUCCESS",
+      data: {
+        securityDeposit: "47.198415",
+        rentRemain: "232.109640",
+        unrecoveredEnergyAmount: "1341057.11932421",
+        dailyRent: "108.793658",
+        rentAmount: "2000346.17391127",
+      },
+    };
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => liveQuitPayload,
+    })) as any;
+
+    // 1. Third-party rental (renter !== receiver): no +10,000 self-tx energy adjustment
+    const thirdParty = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet");
+    expect(thirdParty.source).toBe("backend-api");
+    expect(thirdParty.isEstimateComplete).toBe(true);
+    expect(thirdParty.unknownFields).toEqual([]);
+    expect(thirdParty.securityDeposit).toBeCloseTo(47.198415, 6);
+    expect(thirdParty.rentRemain).toBeCloseTo(232.10964, 6);
+    expect(thirdParty.dailyRent).toBeCloseTo(108.793658, 6);
+    expect(thirdParty.rentAmount).toBeCloseTo(2000346.17391127, 4);
+    expect(thirdParty.unrecoveredEnergyAmount).toBeCloseTo(1341057.11932421, 4);
+    expect(thirdParty.usageChargeRatio).toBe(0.5);
+    const expectedThirdPartyFee = 108.793658 * (1341057.11932421 / 2000346.17391127) * 0.5;
+    expect(thirdParty.usageRental).toBeCloseTo(expectedThirdPartyFee, 6);
+    expect(thirdParty.estimatedRefundTrx).toBeCloseTo(47.198415 + 232.10964 - expectedThirdPartyFee, 6);
+    expect(thirdParty.maxPossibleRefundTrx).toBeCloseTo(279.308055, 6);
+
+    // 2. Self-rental (renter === receiver): adds 10,000 Energy to unrecoveredEnergyAmount (matching EndOrderModal.jsx)
+    const selfRental = await getReturnRentalInfo(RENTER, RENTER, "mainnet");
+    expect(selfRental.isEstimateComplete).toBe(true);
+    expect(selfRental.unknownFields).toEqual([]);
+    const expectedSelfFee = 108.793658 * ((1341057.11932421 + 10_000) / 2000346.17391127) * 0.5;
+    expect(selfRental.usageRental).toBeCloseTo(expectedSelfFee, 6);
+    expect(selfRental.estimatedRefundTrx).toBeCloseTo(47.198415 + 232.10964 - expectedSelfFee, 6);
+
+    // 3. Fee capped at securityDeposit + rentRemain (never negative estimatedRefundTrx)
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          securityDeposit: "10",
+          rentRemain: "5",
+          unrecoveredEnergyAmount: "2000000",
+          dailyRent: "100",
+          rentAmount: "1000000",
+        },
+      }),
+    })) as any;
+    const capped = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet");
+    expect(capped.isEstimateComplete).toBe(true);
+    expect(capped.usageRental).toBe(15);
+    expect(capped.estimatedRefundTrx).toBe(0);
+
+    // 4. Division-by-zero (rentAmount=0 with unrecoveredEnergyAmount>0) marks usageRental/estimatedRefundTrx unknown
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: 0,
+        data: {
+          securityDeposit: "10",
+          rentRemain: "5",
+          unrecoveredEnergyAmount: "1000",
+          dailyRent: "10",
+          rentAmount: "0",
+        },
+      }),
+    })) as any;
+    const zeroRent = await getReturnRentalInfo(RENTER, RECEIVER, "mainnet");
+    expect(zeroRent.isEstimateComplete).toBe(false);
+    expect(zeroRent.usageRental).toBeNull();
+    expect(zeroRent.estimatedRefundTrx).toBeNull();
+    expect(zeroRent.unknownFields).toEqual(expect.arrayContaining(["usageRental", "estimatedRefundTrx"]));
   });
 
   it("returnEnergyRental throws on explicit on-chain failure and sets returnedTrxAmount=null when receipt is unconfirmed", async () => {

@@ -504,8 +504,9 @@ export function registerEnergyTools(server: McpServer) {
     {
       description:
         "Get estimated refund info for returning/canceling an energy rental. " +
-        "Shows how much TRX would be refunded (estimatedRefundTrx), remaining rent, " +
-        "security deposit, usage rental cost, unrecovered energy, and daily rent cost.",
+        "Shows estimatedRefundTrx (deducting unrecovered energy fee using on-chain usageChargeRatio, matching JustLend app), " +
+        "remaining rent, security deposit, usage rental cost, unrecovered energy, and daily rent cost; " +
+        "marks unverified fields as null (listed in unknownFields) when the backend API or usageChargeRatio is unavailable.",
       inputSchema: {
         renterAddress: tronAddress("Renter address. Default: configured wallet").optional(),
         receiverAddress: tronAddress("Receiver address"),

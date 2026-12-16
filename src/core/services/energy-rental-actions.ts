@@ -13,8 +13,10 @@ import { checkResourceSufficiency } from "./lending.js";
 import { fetchWithTimeout, promiseWithTimeout } from "./http.js";
 import {
   TRX_PRECISION,
+  TOKEN_PRECISION,
   DEFAULT_FEE_LIMIT,
   TRON_ADDRESS_RE,
+  HEX_UINT256_EXACT_RE,
   MIN_NEW_RENTAL_DURATION_SECONDS,
   isNileNetwork,
   parseFiniteNonNegative,
@@ -22,6 +24,8 @@ import {
   computePrepaymentSun,
   logEnergyRentalFallback,
   validateTronAddress,
+  viewContractMethod,
+  decodeUint256,
   type RentEnergyOptions,
   type RentInfoResult,
   type RentalPriceEstimate,
@@ -108,6 +112,13 @@ export async function resolveExistingRentalRemainingSeconds(
 /**
  * Get return rental info from the API; when the API is unavailable, return verified on-chain
  * deposit/delegation bounds and mark unverified refund breakdown fields as null/unknown.
+ *
+ * NOTE: `/strx/rent/quit` returns `securityDeposit`, `rentRemain`, and `dailyRent` already
+ * denominated in TRX, and `rentAmount` / `unrecoveredEnergyAmount` already denominated in Energy.
+ * `usageRental` (unrecovered energy deduction) is computed identically to the JustLend web app:
+ *   unrecoveredEnergyFee = dailyRent * (effectiveUnrecoveredEnergy / rentAmount) * usageChargeRatio
+ *   estimatedRefundTrx   = rentRemain + securityDeposit - min(unrecoveredEnergyFee, rentRemain + securityDeposit)
+ * where self-rentals (`renter === receiver`) add 10,000 Energy to account for the return tx consumption.
  */
 export async function getReturnRentalInfo(
   renter: string,
@@ -135,30 +146,83 @@ export async function getReturnRentalInfo(
         const rentRemain = parseFiniteNonNegative(data.rentRemain);
         if (securityDeposit !== null && rentRemain !== null) {
           const unknownFields: string[] = [];
-          const readScaledField = (key: string, scale = TRX_PRECISION): number | null => {
+          const readNumericField = (key: string): number | null => {
             const parsed = parseFiniteNonNegative(data[key]);
             if (parsed === null) {
               unknownFields.push(key);
               return null;
             }
-            return parsed / scale;
+            return parsed;
           };
 
-          const usageRental = readScaledField("usageRental");
-          const dailyRent = readScaledField("dailyRent");
-          const rentAmount = readScaledField("rentAmount");
-          const unrecoveredEnergyAmount = readScaledField("unrecoveredEnergyAmount", 1);
+          const dailyRent = readNumericField("dailyRent");
+          const rentAmount = readNumericField("rentAmount");
+          const unrecoveredEnergyAmount = readNumericField("unrecoveredEnergyAmount");
+
+          // Read on-chain usageChargeRatio() so we deduct unrecovered energy identically to app-justlend.
+          let usageChargeRatio: number | null = null;
+          try {
+            const market = getJustLendAddresses(network).strx.market;
+            const usageChargeHex = await viewContractMethod(market, "usageChargeRatio()", [], network);
+            if (usageChargeHex && HEX_UINT256_EXACT_RE.test(usageChargeHex)) {
+              const decoded = Number(decodeUint256(usageChargeHex)) / TOKEN_PRECISION;
+              if (Number.isFinite(decoded) && decoded >= 0) {
+                usageChargeRatio = decoded;
+              }
+            }
+          } catch {
+            // Fall through: usageChargeRatio stays null and refund estimate is marked incomplete below
+          }
+          if (usageChargeRatio === null) {
+            unknownFields.push("usageChargeRatio");
+          }
+
+          const grossRefundBeforeUnrecovered = securityDeposit + rentRemain;
+          let usageRental: number | null = null;
+          let estimatedRefundTrx: number | null = null;
+
+          if (
+            dailyRent !== null &&
+            rentAmount !== null &&
+            unrecoveredEnergyAmount !== null &&
+            usageChargeRatio !== null
+          ) {
+            const isSelfRental = renter === receiver;
+            const effectiveUnrecoveredEnergy = isSelfRental
+              ? unrecoveredEnergyAmount + 10_000
+              : unrecoveredEnergyAmount;
+
+            if (effectiveUnrecoveredEnergy === 0) {
+              usageRental = 0;
+              estimatedRefundTrx = grossRefundBeforeUnrecovered;
+            } else if (rentAmount > 0) {
+              const rawFee = dailyRent * (effectiveUnrecoveredEnergy / rentAmount) * usageChargeRatio;
+              if (Number.isFinite(rawFee) && rawFee >= 0) {
+                usageRental = Math.min(rawFee, grossRefundBeforeUnrecovered);
+                estimatedRefundTrx = Math.max(0, grossRefundBeforeUnrecovered - usageRental);
+              }
+            }
+          }
+
+          if (usageRental === null) {
+            unknownFields.push("usageRental");
+          }
+          if (estimatedRefundTrx === null) {
+            unknownFields.push("estimatedRefundTrx");
+          }
 
           return {
             hasActiveRental: onChainInfo.hasActiveRental,
             delegatedTrx: onChainInfo.rentBalance,
-            securityDeposit: securityDeposit / TRX_PRECISION,
-            rentRemain: rentRemain / TRX_PRECISION,
+            securityDeposit,
+            rentRemain,
             usageRental,
             dailyRent,
             rentAmount,
             unrecoveredEnergyAmount,
-            estimatedRefundTrx: (securityDeposit + rentRemain) / TRX_PRECISION,
+            usageChargeRatio,
+            estimatedRefundTrx,
+            maxPossibleRefundTrx: grossRefundBeforeUnrecovered,
             source: "backend-api" as const,
             isEstimateComplete: unknownFields.length === 0,
             unknownFields,
@@ -180,6 +244,7 @@ export async function getReturnRentalInfo(
     dailyRent: null,
     rentAmount: null,
     unrecoveredEnergyAmount: null,
+    usageChargeRatio: null,
     estimatedRefundTrx: null,
     maxPossibleRefundTrx: onChainInfo.securityDeposit,
     source: "on-chain-upper-bound" as const,

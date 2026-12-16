@@ -748,7 +748,7 @@ Consume `structuredContent` when available; older clients may continue parsing t
 **Return Rental Info**
 - **Side effect**: 🟢 Read-only (Safe / Network Read)
 - **annotations**: idempotent: false · openWorld: true
-- **Description**: Get estimated refund info for returning/canceling an energy rental. Shows how much TRX would be refunded (estimatedRefundTrx), remaining rent, security deposit, usage rental cost, unrecovered energy, and daily rent cost.
+- **Description**: Get estimated refund info for returning/canceling an energy rental. Shows estimatedRefundTrx (deducting unrecovered energy fee using on-chain usageChargeRatio, matching JustLend app), remaining rent, security deposit, usage rental cost, unrecovered energy, and daily rent cost; marks unverified fields as null (listed in unknownFields) when the backend API or usageChargeRatio is unavailable.
 - **Output schema**: common structured envelope v1.0.0 (`schemaVersion`, `tool`, `result`)
 
 | Param | Type | Required | Default | Description |
