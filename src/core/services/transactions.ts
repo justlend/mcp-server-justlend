@@ -26,8 +26,13 @@ export async function getTransactionInfo(
 export const getTransactionReceipt = getTransactionInfo;
 
 /**
- * Poll until a transaction is confirmed and return its info.
- * Throws after maxAttempts * 2s if it never confirms.
+ * Poll until a transaction is mined and return its execution receipt.
+ * Queries the FullNode receipt first (`getUnconfirmedTransactionInfo` →
+ * `/wallet/gettransactioninfobyid`, available in ~3–6s) and falls back to the
+ * SolidityNode receipt (`getTransactionInfo` → `/walletsolidity/gettransactioninfobyid`)
+ * when FullNode lookup is unavailable or returns empty, avoiding ~60s solidification
+ * delays that can exceed MCP client request timeouts.
+ * Throws after maxAttempts * 2s if it never appears.
  *
  * With `requireSuccess: true`, also throws when the tx is mined but its receipt
  * reports a non-SUCCESS result (REVERT / OUT_OF_ENERGY / …) — so a caller that
@@ -42,16 +47,28 @@ export async function waitForTransaction(
   options: { requireSuccess?: boolean } = {},
 ): Promise<TransactionInfo> {
   const tronWeb = getTronWeb(network);
+  const trx = tronWeb.trx as any;
+  const hasFullNodeLookup = typeof trx?.getUnconfirmedTransactionInfo === "function";
   const maxAttempts = 30;
   const interval = 2000;
 
   for (let i = 0; i < maxAttempts; i++) {
     let info: any;
-    try {
-      info = await tronWeb.trx.getTransactionInfo(txHash);
-    } catch {
-      // RPC hiccup / not indexed yet — keep polling.
-      info = undefined;
+    if (hasFullNodeLookup) {
+      try {
+        info = await trx.getUnconfirmedTransactionInfo(txHash);
+      } catch {
+        // FullNode hiccup / not indexed yet — try SolidityNode below.
+        info = undefined;
+      }
+    }
+    if (!info || !info.id) {
+      try {
+        info = await tronWeb.trx.getTransactionInfo(txHash);
+      } catch {
+        // RPC hiccup / not indexed yet — keep polling.
+        info = undefined;
+      }
     }
     if (info && info.id) {
       // The success-check is deliberately outside the swallowing catch above so
