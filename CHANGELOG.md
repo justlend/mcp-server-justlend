@@ -2,7 +2,7 @@
 
 All notable changes to `@justlend/mcp-server-justlend` are documented here. Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) with [Semantic Versioning](https://semver.org/). Dates are approximate, derived from git history; see the repository log for exact commits.
 
-## [1.1.4] — 2026-12-11
+## [1.1.4] — 2026-12-16
 
 **Theme**: fail-closed energy rental reads, paginated event fallback with explicit completeness, unified additive renewal duration semantics, and optional pre-sign confirmation guards on `rent_energy`.
 
