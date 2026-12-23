@@ -10,8 +10,7 @@ import * as backend from "../../../src/core/services/moolah-backend.js";
 import * as contracts from "../../../src/core/services/contracts.js";
 import * as wallet from "../../../src/core/services/wallet.js";
 
-// Nile is the only network with a configured V2 distributor today —
-// mainnet is "" pending deployment, so all on-chain claim tests target nile.
+// Only Nile has a configured V2 distributor in this server.
 const NILE_DISTRIBUTOR = "TLSPGyZRYeoZsPX2V9tpGYKF85zFyUAb1u";
 
 // Network-free unit tests focused on the parsing logic that determines claim
@@ -165,11 +164,10 @@ describe("getMoolahPendingMiningPeriods", () => {
 
 describe("claimMoolahMiningPeriod (config errors)", () => {
   it("errors clearly when distributor is not configured for the network", async () => {
-    // Mainnet has merkleDistributorV2 = "" until contracts ship. The error
-    // surfaces before any wallet or network call, so no mocks are needed.
+    // An empty address blocks the claim before any wallet or network call.
     await expect(
       claimMoolahMiningPeriod({ periodKey: "0", network: "mainnet" }),
-    ).rejects.toThrow(/V2 mining distributor is not configured/);
+    ).rejects.toThrow(/V2 mining distributor is not configured for mainnet in this MCP server/);
   });
 
   it("requires either periodKey or full claim fields", async () => {

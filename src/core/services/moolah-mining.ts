@@ -360,10 +360,7 @@ export async function claimMoolahMiningPeriod(params: {
   const addresses = getJustLendAddresses(network);
   const distributor = addresses.merkleDistributorV2;
   if (!distributor) {
-    throw new Error(
-      `V2 mining distributor is not configured on ${network}. ` +
-      `Mainnet contract is pending deployment; nile is supported.`,
-    );
+    throw new Error(`V2 mining distributor is not configured for ${network} in this MCP server.`);
   }
 
   // Resolve claim payload. If the caller did not pass merkle fields directly,

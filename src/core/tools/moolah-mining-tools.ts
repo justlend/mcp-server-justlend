@@ -9,9 +9,7 @@ import { toolError, tronAddress, rawUnitsString } from "./shared.js";
  * Mirrors the front-app useMining.js surface: vault APY, accruing/settling
  * state, claimable merkle rounds, and the multi-token claim write path.
  *
- * Note: the V2 merkle distributor is not yet deployed on mainnet. Read-only
- * APIs work on both networks; `claim_moolah_mining_period` errors clearly
- * when the distributor address is empty for the requested network.
+ * Only the claim tool requires a V2 distributor address for the requested network.
  */
 export function registerMoolahMiningTools(server: McpServer) {
 
@@ -121,11 +119,10 @@ export function registerMoolahMiningTools(server: McpServer) {
     "claim_moolah_mining_period",
     {
       description:
-        "Claim a single V2 mining airdrop round via multiClaim() on the Moolah merkle distributor. " +
+        "Claim a single V2 mining airdrop round via multiClaim() on the V2 merkle distributor. " +
         "Pass periodKey from get_moolah_pending_mining_periods (preferred) or supply merkleIndex / index / " +
         "amounts / proof directly. Pre-checks isClaimed() and merkleRoots() on-chain so the wallet does not pay " +
-        "gas for a guaranteed-revert tx. Mainnet currently errors with 'distributor not configured' until the V2 " +
-        "contract ships — nile testnet works.",
+        "gas for a guaranteed-revert tx. This server supports V2 claims on Nile only; mainnet claims are disabled.",
       inputSchema: {
         periodKey:   z.string().optional().describe("Round key from get_moolah_pending_mining_periods (preferred)"),
         merkleIndex: z.union([z.string(), z.number()]).optional().describe("Override: merkle tree index"),
