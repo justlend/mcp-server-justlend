@@ -367,7 +367,9 @@ npm run dev:http     # HTTP/SSE with auto-reload
 
 ## API Reference
 
-> **Machine-readable tool catalog for AI agents:** [`mcp-api-list.md`](./mcp-api-list.md) — a complete, offline-loadable list of every tool with its input schema (parameter / type / required / default), common output schema, MCP side-effect annotations (read-only vs. on-chain write / destructive) and HITL guidance. It is **generated from source** (`npm run gen:api-list`, see [`scripts/gen-mcp-api-list.ts`](./scripts/gen-mcp-api-list.ts)) so it never drifts from the actual tool definitions. Agents can load it to plan tool routing without connecting to the server.
+> **Machine-readable tool catalog for AI agents:** [`mcp-api-list.md`](./mcp-api-list.md) ships with the npm package. Agents can read it offline to plan tool routing using each tool's input schema, common output schema, side-effect annotations and HITL guidance.
+>
+> To regenerate the catalog, run `npm run gen:api-list` in a source checkout. The [generator](https://github.com/justlend/mcp-server-justlend/blob/9dc53a0379cf044fca5d57d09ec1528bb83f307d/scripts/gen-mcp-api-list.ts) is not part of the npm package.
 
 ### Structured output contract
 
