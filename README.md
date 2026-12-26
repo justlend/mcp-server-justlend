@@ -187,7 +187,7 @@ export TRONGRID_API_KEY="your_trongrid_api_key"
 ### Energy direct-purchase API
 
 Direct purchase uses the official production endpoint from the app release by default:
-`https://tegrow.ablesdxd.link`. Limits, durations, prices, payment address, and pool capacity are still
+`https://energy-api.justlend.org`. Limits, durations, prices, payment address, and pool capacity are still
 loaded live; no economic values are hard-coded. Set `JUSTLEND_ENERGY_API_URL` only to override the
 production service. Custom/test endpoints require an explicit trust opt-in:
 
@@ -199,12 +199,16 @@ export JUSTLEND_ALLOW_UNTRUSTED_HOSTS=1 # temporary/custom endpoints only
 Recommended tool sequence:
 
 1. `get_energy_purchase_config` — load live limits, durations, prices, and pool capacity.
-2. `quote_energy_purchase` — obtain an authoritative read-only quote.
-3. Show the exact payer, receivers, duration, and TRX amount to the user.
-4. `buy_energy_direct` — set `confirmPayment=true` only after explicit user confirmation.
-5. `get_energy_purchase_order` — track a token-bearing result.
+2. `quote_energy_purchase` — require `can_fulfill: true` and a transfer address. Contract payments are not supported.
+3. Show the payer, receivers, duration, energy per receiver, exact TRX amount and payment address to the user.
+4. `buy_energy_direct` — pass the confirmed `total_sun` as `expectedAmountSun` and `payment_address` as `expectedPayAddress`. Set `confirmPayment=true` only after explicit confirmation.
+5. `get_energy_purchase_order` — track a token-bearing result. Stop polling on `refunded`; report a refund, not delivery.
 6. `get_energy_purchase_history` — recover accepted/in-progress orders by payer when a retry has no token.
-7. `get_energy_payment_risk` — reconcile any remaining ambiguous payment before signing again.
+7. `get_energy_payment_risk` — inspect unresolved payments without replaying them. Do not start a new payment while any remain.
+
+Recovery is bound to the original API URL and provider. For an outstanding payment created
+before the endpoint change, explicitly select its original mainnet URL with
+`JUSTLEND_ENERGY_API_URL`. The server never retries a signed payment on a different host.
 
 The server signs the native TRX payment but never broadcasts it locally. The configured backend
 validates and may broadcast the signed transaction. Ambiguous submissions retry only the same signed

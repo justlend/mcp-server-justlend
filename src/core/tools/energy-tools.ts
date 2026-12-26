@@ -182,7 +182,7 @@ export function registerEnergyTools(server: McpServer) {
       description:
         "VALUE-MOVING OPERATION. Buy energy by signing a native TRX payment. The MCP server never broadcasts " +
         "the payment locally; the configured energy service validates and may broadcast it. Call quote_energy_purchase " +
-        "first, show the payer, receivers, duration, and exact TRX amount to the user, and set confirmPayment=true only " +
+        "first, show the payer, receivers, duration, exact TRX amount and payment address, and set confirmPayment=true only " +
         "after the user explicitly confirms. Ambiguous submissions retry only the same signed transaction and block a new payment.",
       inputSchema: {
         receiverAddresses: z.array(tronAddress("Address that will receive energy")).min(1).describe("One or more energy receiver addresses"),
