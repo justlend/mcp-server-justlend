@@ -28,7 +28,7 @@ const ORDER_TTL_MS = 5 * 60 * 1000;
 const PAYMENT_RETRY_TIMEOUT_MS = 2 * 60 * 1000;
 const PAYMENT_INTENT_TTL_MS = 30 * 60 * 1000;
 const DETERMINISTIC_PRE_BROADCAST_CODES = new Set([
-  "ADDR_OVERFLOW", "BAD_REQUEST", "CONFIG_INVALID", "EMPTY_RECEIVERS",
+  "ADDR_OVERFLOW", "BAD_REQUEST", "CONFIG_INVALID", "DUPLICATE_ORDER", "EMPTY_RECEIVERS",
   "INVALID_DURATION", "INVALID_RECEIVERS", "PAYMENT_CALC_FAILED",
   "POOL_INSUFFICIENT", "PRICE_MOVED", "RECEIVER_IS_CONTRACT", "TX_EXPIRED",
 ]);
@@ -759,9 +759,16 @@ function signedTransactionForWire(signed: Record<string, any>): SignedEnergyPurc
   };
 }
 
-function shouldClearSignedRisk(error: EnergyPurchaseError): boolean {
-  return error.isBusinessError && Number(error.status) >= 400 && Number(error.status) < 500 &&
-    DETERMINISTIC_PRE_BROADCAST_CODES.has(error.code);
+function isCapacityRefusal(status: number, code: string): boolean {
+  return status === 503 && (code === "ORDER_TEMPORARILY_UNAVAILABLE" || code === "ACTIVATION_BUDGET_LOW");
+}
+
+function isPreBroadcastRejection(error: EnergyPurchaseError): boolean {
+  const status = Number(error.status);
+  return error.isBusinessError && (
+    isCapacityRefusal(status, error.code) ||
+    (status >= 400 && status < 500 && DETERMINISTIC_PRE_BROADCAST_CODES.has(error.code))
+  );
 }
 
 export class EnergyPurchaseApi {
@@ -838,8 +845,7 @@ export class EnergyPurchaseApi {
         ? String(envelope.code).toUpperCase()
         : "HTTP_ERROR";
       // A named refusal is a business result, not an ambiguous gateway outage.
-      const refused = response.status === 503 &&
-        (code === "ORDER_TEMPORARILY_UNAVAILABLE" || code === "ACTIVATION_BUDGET_LOW");
+      const refused = isCapacityRefusal(response.status, code);
       throw new EnergyPurchaseError(code, envelope.msg || `Energy purchase API returned HTTP ${response.status}.`, {
         status: response.status,
         isBusinessError: refused || (response.status >= 400 && response.status < 500 && code !== "HTTP_ERROR"),
@@ -1028,9 +1034,9 @@ export class EnergyPurchaseApi {
           risk.paymentConfirmed = true;
           this.riskStore.save(risk);
           await this.resolveRiskFromHistory(risk);
-        } else if (shouldClearSignedRisk(typed)) {
-          this.riskStore.remove(payerAddress, risk.signedTxId);
         } else {
+          // Refusing a replay says nothing about the original submission.
+          if (isPreBroadcastRejection(typed) && await this.resolveRiskFromHistory(risk)) continue;
           const lookup = await this.lookupTransaction(tronWeb, risk.signedTxId);
           if (lookup.status === "solidified" && lookup.execution === "failed" && !risk.paymentConfirmed) {
             this.riskStore.remove(payerAddress, risk.signedTxId);
@@ -1243,7 +1249,8 @@ export class EnergyPurchaseApi {
     }
 
     let order: Record<string, any> | null = null;
-    while (!order) {
+    // After a lost response, even a definitive rejection only applies to the retry.
+    for (let firstAttempt = true; !order; firstAttempt = false) {
       this.riskStore.save(risk);
       try {
         order = await this.request("POST", ENERGY_PURCHASE_PATHS.buy, {
@@ -1256,7 +1263,7 @@ export class EnergyPurchaseApi {
             risk.paymentConfirmed = true;
             this.riskStore.save(risk);
             typed.paymentRisk = risk;
-          } else if (shouldClearSignedRisk(typed)) {
+          } else if (firstAttempt && isPreBroadcastRejection(typed)) {
             this.riskStore.remove(payerAddress, txId);
           }
           throw typed;
