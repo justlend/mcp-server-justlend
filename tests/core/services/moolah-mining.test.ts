@@ -7,10 +7,11 @@ import {
   claimMoolahMiningPeriod,
 } from "../../../src/core/services/moolah-mining.js";
 import * as backend from "../../../src/core/services/moolah-backend.js";
+import * as chains from "../../../src/core/chains.js";
 import * as contracts from "../../../src/core/services/contracts.js";
 import * as wallet from "../../../src/core/services/wallet.js";
 
-// Only Nile has a configured V2 distributor in this server.
+const MAINNET_DISTRIBUTOR = "TRiE1tGxBitNAMUazZ6Kk7GA36hpPdzUSL";
 const NILE_DISTRIBUTOR = "TLSPGyZRYeoZsPX2V9tpGYKF85zFyUAb1u";
 
 // Network-free unit tests focused on the parsing logic that determines claim
@@ -164,18 +165,25 @@ describe("getMoolahPendingMiningPeriods", () => {
 
 describe("claimMoolahMiningPeriod (config errors)", () => {
   it("errors clearly when distributor is not configured for the network", async () => {
+    const base = chains.getJustLendAddresses("mainnet");
+    vi.spyOn(chains, "getJustLendAddresses").mockReturnValue({
+      ...base,
+      merkleDistributorV2: "",
+    });
     // An empty address blocks the claim before any wallet or network call.
     await expect(
       claimMoolahMiningPeriod({ periodKey: "0", network: "mainnet" }),
     ).rejects.toThrow(/V2 mining distributor is not configured for mainnet in this MCP server/);
   });
 
-  it("requires either periodKey or full claim fields", async () => {
-    // Nile has the address configured, so we expect the validation error,
-    // not the missing-distributor error.
-    await expect(
-      claimMoolahMiningPeriod({ network: "nile" }),
-    ).rejects.toThrow(/Either periodKey or full claim fields/);
+  it("requires either periodKey or full claim fields on mainnet and Nile", async () => {
+    // Both mainnet and Nile have merkleDistributorV2 configured, so we expect
+    // the input validation error rather than a missing-distributor error.
+    for (const network of ["mainnet", "nile"]) {
+      await expect(
+        claimMoolahMiningPeriod({ network }),
+      ).rejects.toThrow(/Either periodKey or full claim fields/);
+    }
   });
 });
 
@@ -287,6 +295,26 @@ describe("claimMoolahMiningPeriod (on-chain pre-checks)", () => {
     expect(res.merkleIndex).toBe(7);
     expect(res.index).toBe(3);
     expect(res.periodKey).toBe("7:3"); // synthesized from indices when no key passed
+  });
+
+  it("submits multiClaim against the mainnet V2 distributor by default", async () => {
+    mockMerkleRootReady();
+    let captured: any = null;
+    const safeSendSpy = vi.spyOn(contracts, "safeSend").mockImplementation(async (params: any) => {
+      captured = params;
+      return { txID: "TXID_MAINNET", message: "ok" } as any;
+    });
+
+    const res = await claimMoolahMiningPeriod({
+      merkleIndex: 1, index: 0,
+      amounts: ["1000000000000000000"],
+      proof: ["0x" + "ab".repeat(32)],
+    });
+
+    expect(safeSendSpy).toHaveBeenCalledOnce();
+    expect(captured.address).toBe(MAINNET_DISTRIBUTOR);
+    expect(captured.functionName).toBe("multiClaim");
+    expect(res.txID).toBe("TXID_MAINNET");
   });
 });
 
