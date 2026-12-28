@@ -127,8 +127,18 @@ export interface PublicEnergyPaymentRisk {
   chainExecution: EnergyPaymentChainExecution;
   networkFingerprint?: string;
   replayAvailable: boolean;
-  recoveredOrderId?: unknown;
-  recoveredState?: unknown;
+  recoveredOrderId?: string | number;
+  recoveredState?: string;
+}
+
+function safePublicOrderId(value: unknown): string | number | undefined {
+  if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+  return undefined;
+}
+
+function safePublicState(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
 export function publicPaymentRisk(risk: EnergyPaymentRisk | PublicEnergyPaymentRisk): PublicEnergyPaymentRisk {
@@ -145,8 +155,8 @@ export function publicPaymentRisk(risk: EnergyPaymentRisk | PublicEnergyPaymentR
     chainExecution: risk.chainExecution || "unknown",
     networkFingerprint: risk.networkFingerprint,
     replayAvailable: anyRisk.signedRequest ? true : anyRisk.replayAvailable === true,
-    recoveredOrderId: recoveredBatch?.id ?? recovered?.id ?? anyRisk.recoveredOrderId,
-    recoveredState: recoveredBatch?.state ?? recovered?.state ?? anyRisk.recoveredState,
+    recoveredOrderId: safePublicOrderId(recoveredBatch?.id) ?? safePublicOrderId(recovered?.id) ?? safePublicOrderId(anyRisk.recoveredOrderId),
+    recoveredState: safePublicState(recoveredBatch?.state) ?? safePublicState(recovered?.state) ?? safePublicState(anyRisk.recoveredState),
   };
 }
 
@@ -728,8 +738,11 @@ function transactionExecution(value: any): EnergyPaymentChainExecution {
 
 function hasTransactionInfo(value: any, txId: string): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const responseId = normalizeHex(value.id);
-  return responseId ? responseId === normalizeHex(txId) : Boolean(value.receipt || value.blockNumber !== undefined);
+  if (value.id !== undefined) {
+    const responseId = normalizeHex(value.id);
+    return Boolean(responseId) && responseId === normalizeHex(txId);
+  }
+  return Boolean(value.receipt || value.blockNumber !== undefined);
 }
 
 function isTransactionNotFound(error: unknown): boolean {

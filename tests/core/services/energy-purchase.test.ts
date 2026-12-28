@@ -314,8 +314,10 @@ describe("energy direct-purchase service", () => {
     });
     expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
     solidifiedTs = 1000 + 60_001; // strictly past safety margin & solidified not_found -> safe unlock
-    // Malformed non-empty SolidityNode response must NOT unlock
+    // Malformed non-empty SolidityNode response or non-string id with REVERT must NOT unlock
     tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ Error: "rate limit" } as any);
+    expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
+    tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ id: 123, receipt: { result: "REVERT" } } as any);
     expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
     // TOCTOU: if tx appears after solidified timestamp check, second lookup must catch it and keep risk locked
     tronWeb.trx.getTransactionInfo
@@ -369,6 +371,39 @@ describe("energy direct-purchase service", () => {
     })).rejects.toMatchObject({ code: "INVALID_RESPONSE", paymentRisk: { signedTxId: TX_ID, replayAvailable: true } });
     expect(buyCalls).toBe(1);
     expect(riskStore.risks).toHaveLength(1);
+  });
+
+  it("drops nested objects from publicPaymentRisk recoveredOrderId and recoveredState", async () => {
+    const tronWeb = tronWebHarness();
+    vi.mocked(getWalletAddress).mockResolvedValue(PAYER);
+    vi.mocked(getSigningClient).mockResolvedValue(tronWeb as any);
+    vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
+    vi.mocked(signTransactionWithWallet).mockImplementation(async transaction => ({ ...transaction, signature: ["aa"] }));
+    const api = new EnergyPurchaseApi({
+      riskStore: new MemoryRiskStore(),
+      networkFingerprint: "https://api.trongrid.io",
+      fetch: async input => {
+        const url = String(input);
+        if (url.endsWith("/config")) return envelope(config());
+        if (url.endsWith("/price")) return envelope({ amount_sun: 2405000, pay_address: PAY_ADDRESS, can_fulfill: true });
+        if (url.endsWith("/buy")) return envelope({ id: { access_token: "secret" }, state: { leak: "nope" } });
+        return envelope({ rows: [], total: 0 });
+      },
+    });
+    let caught: any;
+    try {
+      await api.purchase({
+        receivers: [RECEIVER], energyPerReceiver: 65000, duration: "1h",
+        expectedAmountSun: 2405000, expectedPayAddress: PAY_ADDRESS, network: "mainnet",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(caught.paymentRisk.recoveredOrderId).toBeUndefined();
+    expect(caught.paymentRisk.recoveredState).toBeUndefined();
+    expect(JSON.stringify(caught.paymentRisk)).not.toContain("secret");
+    expect(JSON.stringify(caught.paymentRisk)).not.toContain("nope");
   });
 
   it("reads public payer history with optional server pagination", async () => {
