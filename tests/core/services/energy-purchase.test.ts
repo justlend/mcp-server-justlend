@@ -238,10 +238,17 @@ describe("energy direct-purchase service", () => {
         return new Response(JSON.stringify({ code }), { status });
       },
     });
-    await expect(api.purchase({
-      receivers: [RECEIVER], energyPerReceiver: 65000, duration: "1h",
-      expectedAmountSun: 2405000, expectedPayAddress: PAY_ADDRESS, network: "mainnet",
-    })).rejects.toMatchObject({ code });
+    let caught: unknown;
+    try {
+      await api.purchase({
+        receivers: [RECEIVER], energyPerReceiver: 65000, duration: "1h",
+        expectedAmountSun: 2405000, expectedPayAddress: PAY_ADDRESS, network: "mainnet",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code });
+    expect(Boolean((caught as EnergyPurchaseError).paymentRisk)).toBe(lostResponse);
     expect(attempts).toBe(lostResponse ? 2 : 1);
     expect(riskStore.risks).toHaveLength(lostResponse ? 1 : 0);
     if (lostResponse) {

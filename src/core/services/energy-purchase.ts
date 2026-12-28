@@ -1265,6 +1265,8 @@ export class EnergyPurchaseApi {
             typed.paymentRisk = risk;
           } else if (firstAttempt && isPreBroadcastRejection(typed)) {
             this.riskStore.remove(payerAddress, txId);
+          } else {
+            typed.paymentRisk = risk;
           }
           throw typed;
         }
