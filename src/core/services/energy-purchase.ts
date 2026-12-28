@@ -27,6 +27,7 @@ export const ENERGY_PURCHASE_TERMINAL_STATES = ["delivered", "partial", "failed"
 const ORDER_TTL_MS = 5 * 60 * 1000;
 const PAYMENT_RETRY_TIMEOUT_MS = 2 * 60 * 1000;
 const PAYMENT_INTENT_TTL_MS = 30 * 60 * 1000;
+const EXPIRED_TX_SAFETY_MARGIN_MS = 60 * 1000;
 const DETERMINISTIC_PRE_BROADCAST_CODES = new Set([
   "ADDR_OVERFLOW", "BAD_REQUEST", "CONFIG_INVALID", "DUPLICATE_ORDER", "EMPTY_RECEIVERS",
   "INVALID_DURATION", "INVALID_RECEIVERS", "PAYMENT_CALC_FAILED",
@@ -105,6 +106,8 @@ export interface EnergyPaymentRisk {
   signedTxId: string;
   createdAt: number;
   expiresAt: number;
+  /** Cryptographic raw_data.expiration from the signed transaction (ms). */
+  txExpiration?: number;
   paymentConfirmed: boolean;
   /** FullNode observation first, followed by SolidityNode finality. */
   chainStatus?: EnergyPaymentChainStatus;
@@ -477,6 +480,7 @@ function isEnergyPaymentRisk(value: unknown): value is EnergyPaymentRisk {
     typeof risk.signedTxId === "string" && risk.signedTxId.length > 0 &&
     Number.isSafeInteger(risk.createdAt) && Number(risk.createdAt) >= 0 &&
     Number.isSafeInteger(risk.expiresAt) && Number(risk.expiresAt) > 0 &&
+    (risk.txExpiration === undefined || (Number.isSafeInteger(risk.txExpiration) && Number(risk.txExpiration) > 0)) &&
     typeof risk.paymentConfirmed === "boolean" &&
     (risk.chainStatus === undefined ||
       ["unknown", "observed", "included", "solidified"].includes(risk.chainStatus)) &&
@@ -537,7 +541,7 @@ function resolveBaseUrl(explicit?: string): string {
   } catch (cause) {
     throw new EnergyPurchaseError("CONFIG_INVALID", "JUSTLEND_ENERGY_API_URL must be a valid URL.", { cause });
   }
-  const local = ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+  const local = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
   const insecureLocalAllowed = local && url.protocol === "http:" && envFlag("JUSTLEND_ALLOW_INSECURE_HOSTS");
   if (url.protocol !== "https:" && !insecureLocalAllowed) {
     throw new EnergyPurchaseError("CONFIG_INVALID", "Energy purchase API must use HTTPS.");
@@ -615,6 +619,13 @@ function quoteAmount(value: unknown): number {
   return amount;
 }
 
+function sunToTrxString(sun: number): string {
+  const value = BigInt(sun);
+  const whole = value / 1_000_000n;
+  const frac = (value % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : whole.toString();
+}
+
 function normalizeQuote(value: Record<string, unknown>): EnergyPurchaseQuote {
   if (typeof value?.can_fulfill !== "boolean") {
     throw new EnergyPurchaseError("INVALID_RESPONSE", "Quote must include a boolean can_fulfill.");
@@ -646,7 +657,7 @@ function normalizeQuote(value: Record<string, unknown>): EnergyPurchaseQuote {
   return {
     ...value,
     total_sun: amount,
-    total_trx: value.amount_trx ?? value.total_trx,
+    total_trx: sunToTrxString(amount),
     payment_address: payee,
   } as EnergyPurchaseQuote;
 }
@@ -667,6 +678,7 @@ function normalizeHex(value: unknown): string {
 interface EnergyTransactionLookup {
   status: EnergyPaymentChainStatus | "not_found" | "unavailable";
   execution: EnergyPaymentChainExecution;
+  solidifiedChecked?: boolean;
 }
 
 function transactionExecution(value: any): EnergyPaymentChainExecution {
@@ -931,15 +943,18 @@ export class EnergyPurchaseApi {
     }
 
     // SolidityNode is the finality authority. A result here supersedes FullNode.
+    let solidifiedChecked = false;
     if (typeof trx?.getTransactionInfo === "function") {
       attempted += 1;
       try {
         const info = await trx.getTransactionInfo(txId);
         if (hasTransactionInfo(info, txId)) {
-          return { status: "solidified", execution: transactionExecution(info) };
+          return { status: "solidified", execution: transactionExecution(info), solidifiedChecked: true };
         }
+        solidifiedChecked = true;
       } catch (error) {
-        if (!isTransactionNotFound(error)) unavailable = true;
+        if (isTransactionNotFound(error)) solidifiedChecked = true;
+        else unavailable = true;
       }
     }
 
@@ -952,14 +967,46 @@ export class EnergyPurchaseApi {
         const transaction = await trx.getTransaction(txId);
         if (normalizeHex(transaction?.txID) === normalizeHex(txId)) {
           const execution = transactionExecution(transaction);
-          return { status: execution === "unknown" ? "observed" : "included", execution };
+          return { status: execution === "unknown" ? "observed" : "included", execution, solidifiedChecked };
         }
       } catch (error) {
         if (!isTransactionNotFound(error)) unavailable = true;
       }
     }
 
-    return { status: attempted === 0 || unavailable ? "unavailable" : "not_found", execution: "unknown" };
+    return {
+      status: attempted === 0 || unavailable ? "unavailable" : "not_found",
+      execution: "unknown",
+      solidifiedChecked: !unavailable && solidifiedChecked,
+    };
+  }
+
+  private async lookupSolidifiedBlockTimestamp(tronWeb: TronWeb): Promise<number | null> {
+    const anyWeb = tronWeb as any;
+    try {
+      let block: any = null;
+      if (typeof anyWeb?.trx?.getConfirmedCurrentBlock === "function") {
+        block = await anyWeb.trx.getConfirmedCurrentBlock();
+      } else if (typeof anyWeb?.solidityNode?.request === "function") {
+        block = await anyWeb.solidityNode.request("walletsolidity/getnowblock");
+      }
+      const ts = Number(block?.block_header?.raw_data?.timestamp);
+      return Number.isSafeInteger(ts) && ts > 0 ? ts : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async isProvenExpiredUnbroadcast(
+    tronWeb: TronWeb,
+    risk: EnergyPaymentRisk,
+    lookup: EnergyTransactionLookup,
+  ): Promise<boolean> {
+    if (risk.paymentConfirmed || lookup.status !== "not_found" || !lookup.solidifiedChecked) return false;
+    const rawExp = risk.txExpiration ?? Number(risk.signedRequest?.signed_transaction?.raw_data?.expiration);
+    if (!Number.isSafeInteger(rawExp) || rawExp <= 0) return false;
+    const solidifiedTs = await this.lookupSolidifiedBlockTimestamp(tronWeb);
+    return solidifiedTs !== null && solidifiedTs > rawExp + EXPIRED_TX_SAFETY_MARGIN_MS;
   }
 
   private recordChainLookup(risk: EnergyPaymentRisk, lookup: EnergyTransactionLookup): void {
@@ -1039,6 +1086,8 @@ export class EnergyPurchaseApi {
           if (isPreBroadcastRejection(typed) && await this.resolveRiskFromHistory(risk)) continue;
           const lookup = await this.lookupTransaction(tronWeb, risk.signedTxId);
           if (lookup.status === "solidified" && lookup.execution === "failed" && !risk.paymentConfirmed) {
+            this.riskStore.remove(payerAddress, risk.signedTxId);
+          } else if (await this.isProvenExpiredUnbroadcast(tronWeb, risk, lookup)) {
             this.riskStore.remove(payerAddress, risk.signedTxId);
           } else {
             this.recordChainLookup(risk, lookup);
@@ -1217,9 +1266,9 @@ export class EnergyPurchaseApi {
         { cause },
       );
     }
-    const signedDeadline = Number.isFinite(Number(signed.raw_data?.expiration))
-      ? Number(signed.raw_data.expiration)
-      : this.now() + ORDER_TTL_MS;
+    const rawExpiration = Number(signed.raw_data?.expiration);
+    const txExpiration = Number.isSafeInteger(rawExpiration) && rawExpiration > 0 ? rawExpiration : undefined;
+    const signedDeadline = txExpiration ?? this.now() + ORDER_TTL_MS;
     const retryDeadline = Math.min(signedDeadline, this.now() + this.paymentRetryTimeoutMs);
     const signedRequest: SignedEnergyPurchaseRequest = {
       receivers: [...input.receivers],
@@ -1234,6 +1283,7 @@ export class EnergyPurchaseApi {
       signedTxId: txId,
       createdAt: this.now(),
       expiresAt: signedDeadline,
+      ...(txExpiration !== undefined ? { txExpiration } : {}),
       paymentConfirmed: false,
       chainStatus: "unknown",
       chainExecution: "unknown",

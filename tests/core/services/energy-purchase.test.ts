@@ -259,6 +259,58 @@ describe("energy direct-purchase service", () => {
     expect(signTransactionWithWallet).toHaveBeenCalledTimes(1);
   });
 
+  it("derives total_trx strictly from authoritative total_sun even if backend amount_trx disagrees", async () => {
+    const api = new EnergyPurchaseApi({
+      fetch: async input => String(input).endsWith("/config")
+        ? envelope(config())
+        : envelope({ amount_sun: 120000000, amount_trx: "1.2", pay_address: PAY_ADDRESS, can_fulfill: true }),
+    });
+    const quote = await api.quote([RECEIVER], 65000, "1h");
+    expect(quote.total_sun).toBe(120000000);
+    expect(quote.total_trx).toBe("120");
+  });
+
+  it("accepts IPv6 loopback [::1] only when insecure local hosts are explicitly allowed", () => {
+    process.env.JUSTLEND_ALLOW_UNTRUSTED_HOSTS = "1";
+    process.env.JUSTLEND_ALLOW_INSECURE_HOSTS = "1";
+    const api = new EnergyPurchaseApi({ baseUrl: "http://[::1]:8787", fetch: vi.fn() });
+    expect(api.baseUrl).toBe("http://[::1]:8787");
+  });
+
+  it("clears an unbroadcast expired risk only when solidified block time exceeds txExpiration + safety margin", async () => {
+    const tronWeb = tronWebHarness();
+    let solidifiedTs = 1000 + 60_000; // exactly at boundary -> must stay blocked
+    (tronWeb.trx as any).getConfirmedCurrentBlock = vi.fn(async () => ({
+      block_header: { raw_data: { timestamp: solidifiedTs } },
+    }));
+    vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
+    const riskStore = new MemoryRiskStore();
+    riskStore.save({
+      payerAddress: PAYER,
+      signedTxId: TX_ID,
+      createdAt: 1,
+      expiresAt: 1000,
+      txExpiration: 1000,
+      paymentConfirmed: false,
+      networkFingerprint: "api=https://energy-api.justlend.org;provider=https://api.trongrid.io",
+      signedRequest: {
+        receivers: [RECEIVER],
+        energy_per_receiver: 65000,
+        duration: "1h",
+        payer_address: PAYER,
+        signed_transaction: { txID: TX_ID, raw_data: { expiration: 1000 }, raw_data_hex: "aa", signature: ["bb"], visible: true },
+      },
+    });
+    const api = new EnergyPurchaseApi({
+      riskStore,
+      networkFingerprint: "https://api.trongrid.io",
+      fetch: async () => { throw new Error("backend unreachable"); },
+    });
+    expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
+    solidifiedTs = 1000 + 60_001; // strictly past safety margin & solidified not_found -> safe unlock
+    expect(await api.reconcilePaymentRisks(PAYER)).toEqual([]);
+  });
+
   it("reads public payer history with optional server pagination", async () => {
     const calls: string[] = [];
     const api = new EnergyPurchaseApi({

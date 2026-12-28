@@ -185,6 +185,12 @@ describe("claimMoolahMiningPeriod (config errors)", () => {
       ).rejects.toThrow(/Either periodKey or full claim fields/);
     }
   });
+
+  it("rejects unknown networks in getApiHost instead of falling back to mainnet", () => {
+    for (const network of ["", "shasta", "unknown"]) {
+      expect(() => chains.getApiHost(network)).toThrow(/Unsupported network/);
+    }
+  });
 });
 
 // ── On-chain pre-checks + happy path ───────────────────────────────────────
