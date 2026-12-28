@@ -248,7 +248,12 @@ describe("energy direct-purchase service", () => {
       caught = err;
     }
     expect(caught).toMatchObject({ code });
-    expect(Boolean((caught as EnergyPurchaseError).paymentRisk)).toBe(lostResponse);
+    const riskPayload = (caught as EnergyPurchaseError).paymentRisk;
+    expect(Boolean(riskPayload)).toBe(lostResponse);
+    if (lostResponse) {
+      expect(riskPayload).toMatchObject({ signedTxId: TX_ID, replayAvailable: true });
+      expect((riskPayload as any).signedRequest).toBeUndefined();
+    }
     expect(attempts).toBe(lostResponse ? 2 : 1);
     expect(riskStore.risks).toHaveLength(lostResponse ? 1 : 0);
     if (lostResponse) {
@@ -268,6 +273,7 @@ describe("energy direct-purchase service", () => {
     const quote = await api.quote([RECEIVER], 65000, "1h");
     expect(quote.total_sun).toBe(120000000);
     expect(quote.total_trx).toBe("120");
+    expect(quote.amount_trx).toBe("120");
   });
 
   it("accepts IPv6 loopback [::1] only when insecure local hosts are explicitly allowed", () => {
@@ -308,6 +314,9 @@ describe("energy direct-purchase service", () => {
     });
     expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
     solidifiedTs = 1000 + 60_001; // strictly past safety margin & solidified not_found -> safe unlock
+    // Malformed non-empty SolidityNode response must NOT unlock
+    tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ Error: "rate limit" } as any);
+    expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
     expect(await api.reconcilePaymentRisks(PAYER)).toEqual([]);
   });
 

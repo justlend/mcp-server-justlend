@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as services from "../services/index.js";
+import { publicPaymentRisk as sanitizePaymentRisk } from "../services/energy-purchase.js";
 import { sanitizeError, tronAddress, toolError } from "./shared.js";
 
 const STRICT_NUMERIC_STRING_RE = /^\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
@@ -19,21 +20,7 @@ function strictFiniteNumber(min: number) {
 
 function publicPaymentRisk(risk: any): Record<string, unknown> | undefined {
   if (!risk || typeof risk !== "object") return undefined;
-  const recovered = risk.recoveredOrder && typeof risk.recoveredOrder === "object" ? risk.recoveredOrder : undefined;
-  const recoveredBatch = recovered?.batch && typeof recovered.batch === "object" ? recovered.batch : undefined;
-  return {
-    payerAddress: risk.payerAddress,
-    signedTxId: risk.signedTxId,
-    createdAt: risk.createdAt,
-    expiresAt: risk.expiresAt,
-    paymentConfirmed: risk.paymentConfirmed === true,
-    chainStatus: risk.chainStatus || "unknown",
-    chainExecution: risk.chainExecution || "unknown",
-    networkFingerprint: risk.networkFingerprint,
-    replayAvailable: Boolean(risk.signedRequest),
-    recoveredOrderId: recoveredBatch?.id ?? recovered?.id,
-    recoveredState: recoveredBatch?.state ?? recovered?.state,
-  };
+  return sanitizePaymentRisk(risk) as unknown as Record<string, unknown>;
 }
 
 function energyPurchaseToolError(error: any) {
