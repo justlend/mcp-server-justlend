@@ -1052,7 +1052,12 @@ export class EnergyPurchaseApi {
     const rawExp = risk.txExpiration ?? Number(risk.signedRequest?.signed_transaction?.raw_data?.expiration);
     if (!Number.isSafeInteger(rawExp) || rawExp <= 0) return false;
     const solidifiedTs = await this.lookupSolidifiedBlockTimestamp(tronWeb);
-    return solidifiedTs !== null && solidifiedTs > rawExp + EXPIRED_TX_SAFETY_MARGIN_MS;
+    if (solidifiedTs === null || solidifiedTs <= rawExp + EXPIRED_TX_SAFETY_MARGIN_MS) return false;
+    // Re-check absence AFTER establishing solidified block time > expiration + margin (prevents freeze/TOCTOU).
+    const confirmedAbsent = await this.lookupTransaction(tronWeb, risk.signedTxId);
+    if (confirmedAbsent.status === "not_found" && confirmedAbsent.solidifiedChecked === true) return true;
+    this.recordChainLookup(risk, confirmedAbsent);
+    return false;
   }
 
   private recordChainLookup(risk: EnergyPaymentRisk, lookup: EnergyTransactionLookup): void {
@@ -1409,6 +1414,12 @@ export class EnergyPurchaseApi {
           throw unknown;
         }
         await this.sleep(this.paymentRetryIntervalMs);
+        continue;
+      }
+      if (!order || typeof order !== "object" || Array.isArray(order)) {
+        const invalid = new EnergyPurchaseError("INVALID_RESPONSE", "Energy purchase response is missing an order payload.");
+        invalid.paymentRisk = publicPaymentRisk(risk);
+        throw invalid;
       }
     }
 

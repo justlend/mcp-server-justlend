@@ -317,7 +317,58 @@ describe("energy direct-purchase service", () => {
     // Malformed non-empty SolidityNode response must NOT unlock
     tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ Error: "rate limit" } as any);
     expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
+    // TOCTOU: if tx appears after solidified timestamp check, second lookup must catch it and keep risk locked
+    tronWeb.trx.getTransactionInfo
+      .mockResolvedValueOnce({} as any)
+      .mockResolvedValueOnce({ id: TX_ID, blockNumber: 100, receipt: { result: "SUCCESS" } } as any);
+    const appeared = await api.reconcilePaymentRisks(PAYER);
+    expect(appeared).toHaveLength(1);
+    expect(appeared[0]).toMatchObject({ paymentConfirmed: true, chainStatus: "solidified" });
+    // Reset risk to unbroadcast and verify clean post-expiration unlock
+    riskStore.save({
+      payerAddress: PAYER,
+      signedTxId: TX_ID,
+      createdAt: 1,
+      expiresAt: 1000,
+      txExpiration: 1000,
+      paymentConfirmed: false,
+      networkFingerprint: "api=https://energy-api.justlend.org;provider=https://api.trongrid.io",
+      signedRequest: {
+        receivers: [RECEIVER],
+        energy_per_receiver: 65000,
+        duration: "1h",
+        payer_address: PAYER,
+        signed_transaction: { txID: TX_ID, raw_data: { expiration: 1000 }, raw_data_hex: "aa", signature: ["bb"], visible: true },
+      },
+    });
     expect(await api.reconcilePaymentRisks(PAYER)).toEqual([]);
+  });
+
+  it("throws INVALID_RESPONSE without infinite retry when /buy returns HTTP 200 with null data", async () => {
+    const tronWeb = tronWebHarness();
+    vi.mocked(getWalletAddress).mockResolvedValue(PAYER);
+    vi.mocked(getSigningClient).mockResolvedValue(tronWeb as any);
+    vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
+    vi.mocked(signTransactionWithWallet).mockImplementation(async transaction => ({ ...transaction, signature: ["aa"] }));
+    const riskStore = new MemoryRiskStore();
+    let buyCalls = 0;
+    const api = new EnergyPurchaseApi({
+      riskStore,
+      networkFingerprint: "https://api.trongrid.io",
+      fetch: async input => {
+        const url = String(input);
+        if (url.endsWith("/config")) return envelope(config());
+        if (url.endsWith("/price")) return envelope({ amount_sun: 2405000, pay_address: PAY_ADDRESS, can_fulfill: true });
+        if (url.endsWith("/buy")) { buyCalls += 1; return envelope(null); }
+        return envelope({ rows: [], total: 0 });
+      },
+    });
+    await expect(api.purchase({
+      receivers: [RECEIVER], energyPerReceiver: 65000, duration: "1h",
+      expectedAmountSun: 2405000, expectedPayAddress: PAY_ADDRESS, network: "mainnet",
+    })).rejects.toMatchObject({ code: "INVALID_RESPONSE", paymentRisk: { signedTxId: TX_ID, replayAvailable: true } });
+    expect(buyCalls).toBe(1);
+    expect(riskStore.risks).toHaveLength(1);
   });
 
   it("reads public payer history with optional server pagination", async () => {
