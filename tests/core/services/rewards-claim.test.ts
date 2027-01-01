@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   routeV1ClaimEntry,
   claimV1MiningPeriod,
-  type V1ClaimRoute,
 } from "../../../src/core/services/rewards.js";
 import * as records from "../../../src/core/services/records.js";
 
@@ -10,22 +9,21 @@ import * as records from "../../../src/core/services/records.js";
 const USDD_TOKEN_MAINNET = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";
 const USDD_DISTRIBUTOR_MAINNET = "TYxJzmeDyxuxFbaGywjivfkft75qLeS485";
 const MAIN_DISTRIBUTOR_MAINNET = "TQoiXqruw4SqYPwHAd6QiNZ3ES4rLsejAj";
-const MULTI_DISTRIBUTOR_MAINNET = "TUsyCPRyQdMsn9WnJcssBFXtzg6bUVbty6";
 
 beforeEach(() => {
   vi.restoreAllMocks();
 });
 
 describe("routeV1ClaimEntry — front-app Reward.jsx parity", () => {
-  it("routes array-amount entries to the multi distributor with array selector", () => {
+  it.each([
+    ["mainnet", "TEsWjG59U5K2ixE8CxHAfKR4M7Vhukrcs9"],
+    ["nile", "TMdyzCYQPCs2ymAj8FRjdrcUzyM45koBxa"],
+  ])("routes array amounts to the %s multi-token distributor", (network, distributor) => {
     const route = routeV1ClaimEntry(
       { amount: ["1000000", "2000000"], tokenAddress: ["TX...", "TY..."] },
-      "mainnet",
+      network,
     );
-    const r = route as V1ClaimRoute;
-    expect(r.distributor).toBe(MULTI_DISTRIBUTOR_MAINNET);
-    expect(r.selector).toBe("multi");
-    expect(r.type).toBe("multi");
+    expect(route).toEqual({ distributor, selector: "multi", type: "multi" });
   });
 
   it("routes single-amount USDD entries by tokenAddress to the USDDNEW distributor", () => {

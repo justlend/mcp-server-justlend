@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as services from "../services/index.js";
+import { publicPaymentRisk as sanitizePaymentRisk } from "../services/energy-purchase.js";
 import { sanitizeError, tronAddress, toolError } from "./shared.js";
 
 const STRICT_NUMERIC_STRING_RE = /^\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
@@ -19,21 +20,7 @@ function strictFiniteNumber(min: number) {
 
 function publicPaymentRisk(risk: any): Record<string, unknown> | undefined {
   if (!risk || typeof risk !== "object") return undefined;
-  const recovered = risk.recoveredOrder && typeof risk.recoveredOrder === "object" ? risk.recoveredOrder : undefined;
-  const recoveredBatch = recovered?.batch && typeof recovered.batch === "object" ? recovered.batch : undefined;
-  return {
-    payerAddress: risk.payerAddress,
-    signedTxId: risk.signedTxId,
-    createdAt: risk.createdAt,
-    expiresAt: risk.expiresAt,
-    paymentConfirmed: risk.paymentConfirmed === true,
-    chainStatus: risk.chainStatus || "unknown",
-    chainExecution: risk.chainExecution || "unknown",
-    networkFingerprint: risk.networkFingerprint,
-    replayAvailable: Boolean(risk.signedRequest),
-    recoveredOrderId: recoveredBatch?.id ?? recovered?.id,
-    recoveredState: recoveredBatch?.state ?? recovered?.state,
-  };
+  return sanitizePaymentRisk(risk) as unknown as Record<string, unknown>;
 }
 
 function energyPurchaseToolError(error: any) {
@@ -182,7 +169,7 @@ export function registerEnergyTools(server: McpServer) {
       description:
         "VALUE-MOVING OPERATION. Buy energy by signing a native TRX payment. The MCP server never broadcasts " +
         "the payment locally; the configured energy service validates and may broadcast it. Call quote_energy_purchase " +
-        "first, show the payer, receivers, duration, and exact TRX amount to the user, and set confirmPayment=true only " +
+        "first, show the payer, receivers, duration, exact TRX amount and payment address, and set confirmPayment=true only " +
         "after the user explicitly confirms. Ambiguous submissions retry only the same signed transaction and block a new payment.",
       inputSchema: {
         receiverAddresses: z.array(tronAddress("Address that will receive energy")).min(1).describe("One or more energy receiver addresses"),

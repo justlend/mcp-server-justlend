@@ -114,13 +114,14 @@ describe("energy direct-purchase service", () => {
   it("uses the official production endpoint without an untrusted-host opt-in", () => {
     delete process.env.JUSTLEND_ALLOW_UNTRUSTED_HOSTS;
     const api = new EnergyPurchaseApi({ fetch: vi.fn() });
+    expect(DEFAULT_ENERGY_PURCHASE_API_URL).toBe("https://energy-api.justlend.org");
     expect(api.baseUrl).toBe(DEFAULT_ENERGY_PURCHASE_API_URL);
   });
 
-  it("does not pair the production API with a non-mainnet signer", async () => {
+  it.each([DEFAULT_ENERGY_PURCHASE_API_URL, "https://tegrow.ablesdxd.link"])("blocks %s with a Nile signer", async baseUrl => {
     delete process.env.JUSTLEND_ALLOW_UNTRUSTED_HOSTS;
     vi.mocked(getWalletAddress).mockResolvedValue(PAYER);
-    const api = new EnergyPurchaseApi({ fetch: vi.fn(), riskStore: new MemoryRiskStore() });
+    const api = new EnergyPurchaseApi({ baseUrl, fetch: vi.fn(), riskStore: new MemoryRiskStore() });
 
     await expect(api.purchase({
       receivers: [RECEIVER],
@@ -168,6 +169,241 @@ describe("energy direct-purchase service", () => {
       amount_sun: 2340000,
       pay_address: PAY_ADDRESS,
     });
+  });
+
+  it.each([
+    [{ can_fulfill: undefined }, "INVALID_RESPONSE"],
+    [{ can_fulfill: "true" }, "INVALID_RESPONSE"],
+    [{ can_fulfill: false }, "POOL_INSUFFICIENT"],
+    [{ payment_route: "contract", pay_address: null }, "ORDER_TEMPORARILY_UNAVAILABLE"],
+    [{ payment_route: "contract" }, "ORDER_TEMPORARILY_UNAVAILABLE"],
+    [{ payment_route: "unknown" }, "INVALID_RESPONSE"],
+    [{ pay_address: undefined }, "ORDER_TEMPORARILY_UNAVAILABLE"],
+    [{ pay_address: " " }, "ORDER_TEMPORARILY_UNAVAILABLE"],
+    [{ pay_address: null, payment_address: PAY_ADDRESS }, "ORDER_TEMPORARILY_UNAVAILABLE"],
+    [{ payment_address: RECEIVER }, "INVALID_RESPONSE"],
+    [{ total_sun: 1 }, "INVALID_RESPONSE"],
+  ] as const)("blocks unsupported quotes before signing: %j", async (overrides, code) => {
+    const tronWeb = tronWebHarness();
+    vi.mocked(getWalletAddress).mockResolvedValue(PAYER);
+    vi.mocked(getSigningClient).mockResolvedValue(tronWeb as any);
+    vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
+    const fetch = vi.fn(async (url: string | URL | Request) => String(url).endsWith("/v1/config")
+      ? envelope(config())
+      : envelope({ can_fulfill: true, amount_sun: 2405000, pay_address: PAY_ADDRESS, ...overrides }));
+    const api = new EnergyPurchaseApi({ fetch, riskStore: new MemoryRiskStore() });
+    await expect(api.purchase({
+      receivers: [RECEIVER], energyPerReceiver: 65000, duration: "1h",
+      expectedAmountSun: 2405000, expectedPayAddress: PAY_ADDRESS,
+    })).rejects.toMatchObject({ code });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(tronWeb.transactionBuilder.sendTrx).not.toHaveBeenCalled();
+    expect(signTransactionWithWallet).not.toHaveBeenCalled();
+  });
+
+  it.each(["ORDER_TEMPORARILY_UNAVAILABLE", "ACTIVATION_BUDGET_LOW", "HTTP_ERROR"])(
+    "distinguishes a named 503 refusal from a gateway failure: %s", async code => {
+      const api = new EnergyPurchaseApi({ fetch: async () => new Response(JSON.stringify({ code }), { status: 503 }) });
+      await expect(api.quote([RECEIVER], 65000, "1h", config())).rejects.toMatchObject({
+        code, isBusinessError: code !== "HTTP_ERROR", retryable: code === "HTTP_ERROR",
+      });
+    },
+  );
+
+  it.each([
+    [400, "TX_EXPIRED", false],
+    [409, "DUPLICATE_ORDER", false],
+    [503, "ORDER_TEMPORARILY_UNAVAILABLE", false],
+    [503, "ACTIVATION_BUDGET_LOW", false],
+    [400, "TX_EXPIRED", true],
+    [503, "ORDER_TEMPORARILY_UNAVAILABLE", true],
+  ] as const)("handles /buy %i %s with prior response lost: %s", async (status, code, lostResponse) => {
+    const tronWeb = tronWebHarness();
+    vi.mocked(getWalletAddress).mockResolvedValue(PAYER);
+    vi.mocked(getSigningClient).mockResolvedValue(tronWeb as any);
+    vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
+    vi.mocked(signTransactionWithWallet).mockImplementation(async transaction => ({ ...transaction, signature: ["aa"] }));
+    const riskStore = new MemoryRiskStore();
+    let attempts = 0;
+    let matched = false;
+    const api = new EnergyPurchaseApi({
+      riskStore, now: () => 1,
+      sleep: async () => { expect(attempts).toBe(1); },
+      fetch: async input => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/config")) return envelope(config());
+        if (path.endsWith("/price")) return envelope({ amount_sun: 2405000, pay_address: PAY_ADDRESS, can_fulfill: true });
+        if (path.endsWith("/history")) return envelope({ rows: matched ? [{ payment_tx_id: TX_ID }] : [] });
+        if (++attempts === 1 && lostResponse) throw new Error("no response");
+        return new Response(JSON.stringify({ code }), { status });
+      },
+    });
+    let caught: unknown;
+    try {
+      await api.purchase({
+        receivers: [RECEIVER], energyPerReceiver: 65000, duration: "1h",
+        expectedAmountSun: 2405000, expectedPayAddress: PAY_ADDRESS, network: "mainnet",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code });
+    const riskPayload = (caught as EnergyPurchaseError).paymentRisk;
+    expect(Boolean(riskPayload)).toBe(lostResponse);
+    if (lostResponse) {
+      expect(riskPayload).toMatchObject({ signedTxId: TX_ID, replayAvailable: true });
+      expect((riskPayload as any).signedRequest).toBeUndefined();
+    }
+    expect(attempts).toBe(lostResponse ? 2 : 1);
+    expect(riskStore.risks).toHaveLength(lostResponse ? 1 : 0);
+    if (lostResponse) {
+      await expect(api.reconcilePaymentRisks(PAYER)).resolves.toHaveLength(1);
+      matched = true;
+      await expect(api.reconcilePaymentRisks(PAYER)).resolves.toEqual([]);
+    }
+    expect(signTransactionWithWallet).toHaveBeenCalledTimes(1);
+  });
+
+  it("derives total_trx strictly from authoritative total_sun even if backend amount_trx disagrees", async () => {
+    const api = new EnergyPurchaseApi({
+      fetch: async input => String(input).endsWith("/config")
+        ? envelope(config())
+        : envelope({ amount_sun: 120000000, amount_trx: "1.2", pay_address: PAY_ADDRESS, can_fulfill: true }),
+    });
+    const quote = await api.quote([RECEIVER], 65000, "1h");
+    expect(quote.total_sun).toBe(120000000);
+    expect(quote.total_trx).toBe("120");
+    expect(quote.amount_trx).toBe("120");
+  });
+
+  it("accepts IPv6 loopback [::1] only when insecure local hosts are explicitly allowed", () => {
+    process.env.JUSTLEND_ALLOW_UNTRUSTED_HOSTS = "1";
+    process.env.JUSTLEND_ALLOW_INSECURE_HOSTS = "1";
+    const api = new EnergyPurchaseApi({ baseUrl: "http://[::1]:8787", fetch: vi.fn() });
+    expect(api.baseUrl).toBe("http://[::1]:8787");
+  });
+
+  it("clears an unbroadcast expired risk only when solidified block time exceeds txExpiration + safety margin", async () => {
+    const tronWeb = tronWebHarness();
+    let solidifiedTs = 1000 + 60_000; // exactly at boundary -> must stay blocked
+    (tronWeb.trx as any).getConfirmedCurrentBlock = vi.fn(async () => ({
+      block_header: { raw_data: { timestamp: solidifiedTs } },
+    }));
+    vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
+    const riskStore = new MemoryRiskStore();
+    riskStore.save({
+      payerAddress: PAYER,
+      signedTxId: TX_ID,
+      createdAt: 1,
+      expiresAt: 1000,
+      txExpiration: 1000,
+      paymentConfirmed: false,
+      networkFingerprint: "api=https://energy-api.justlend.org;provider=https://api.trongrid.io",
+      signedRequest: {
+        receivers: [RECEIVER],
+        energy_per_receiver: 65000,
+        duration: "1h",
+        payer_address: PAYER,
+        signed_transaction: { txID: TX_ID, raw_data: { expiration: 1000 }, raw_data_hex: "aa", signature: ["bb"], visible: true },
+      },
+    });
+    const api = new EnergyPurchaseApi({
+      riskStore,
+      networkFingerprint: "https://api.trongrid.io",
+      fetch: async () => { throw new Error("backend unreachable"); },
+    });
+    expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
+    solidifiedTs = 1000 + 60_001; // strictly past safety margin & solidified not_found -> safe unlock
+    // Malformed non-empty SolidityNode response or non-string id with REVERT must NOT unlock
+    tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ Error: "rate limit" } as any);
+    expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
+    tronWeb.trx.getTransactionInfo.mockResolvedValueOnce({ id: 123, receipt: { result: "REVERT" } } as any);
+    expect(await api.reconcilePaymentRisks(PAYER)).toHaveLength(1);
+    // TOCTOU: if tx appears after solidified timestamp check, second lookup must catch it and keep risk locked
+    tronWeb.trx.getTransactionInfo
+      .mockResolvedValueOnce({} as any)
+      .mockResolvedValueOnce({ id: TX_ID, blockNumber: 100, receipt: { result: "SUCCESS" } } as any);
+    const appeared = await api.reconcilePaymentRisks(PAYER);
+    expect(appeared).toHaveLength(1);
+    expect(appeared[0]).toMatchObject({ paymentConfirmed: true, chainStatus: "solidified" });
+    // Reset risk to unbroadcast and verify clean post-expiration unlock
+    riskStore.save({
+      payerAddress: PAYER,
+      signedTxId: TX_ID,
+      createdAt: 1,
+      expiresAt: 1000,
+      txExpiration: 1000,
+      paymentConfirmed: false,
+      networkFingerprint: "api=https://energy-api.justlend.org;provider=https://api.trongrid.io",
+      signedRequest: {
+        receivers: [RECEIVER],
+        energy_per_receiver: 65000,
+        duration: "1h",
+        payer_address: PAYER,
+        signed_transaction: { txID: TX_ID, raw_data: { expiration: 1000 }, raw_data_hex: "aa", signature: ["bb"], visible: true },
+      },
+    });
+    expect(await api.reconcilePaymentRisks(PAYER)).toEqual([]);
+  });
+
+  it("throws INVALID_RESPONSE without infinite retry when /buy returns HTTP 200 with null data", async () => {
+    const tronWeb = tronWebHarness();
+    vi.mocked(getWalletAddress).mockResolvedValue(PAYER);
+    vi.mocked(getSigningClient).mockResolvedValue(tronWeb as any);
+    vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
+    vi.mocked(signTransactionWithWallet).mockImplementation(async transaction => ({ ...transaction, signature: ["aa"] }));
+    const riskStore = new MemoryRiskStore();
+    let buyCalls = 0;
+    const api = new EnergyPurchaseApi({
+      riskStore,
+      networkFingerprint: "https://api.trongrid.io",
+      fetch: async input => {
+        const url = String(input);
+        if (url.endsWith("/config")) return envelope(config());
+        if (url.endsWith("/price")) return envelope({ amount_sun: 2405000, pay_address: PAY_ADDRESS, can_fulfill: true });
+        if (url.endsWith("/buy")) { buyCalls += 1; return envelope(null); }
+        return envelope({ rows: [], total: 0 });
+      },
+    });
+    await expect(api.purchase({
+      receivers: [RECEIVER], energyPerReceiver: 65000, duration: "1h",
+      expectedAmountSun: 2405000, expectedPayAddress: PAY_ADDRESS, network: "mainnet",
+    })).rejects.toMatchObject({ code: "INVALID_RESPONSE", paymentRisk: { signedTxId: TX_ID, replayAvailable: true } });
+    expect(buyCalls).toBe(1);
+    expect(riskStore.risks).toHaveLength(1);
+  });
+
+  it("drops nested objects from publicPaymentRisk recoveredOrderId and recoveredState", async () => {
+    const tronWeb = tronWebHarness();
+    vi.mocked(getWalletAddress).mockResolvedValue(PAYER);
+    vi.mocked(getSigningClient).mockResolvedValue(tronWeb as any);
+    vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
+    vi.mocked(signTransactionWithWallet).mockImplementation(async transaction => ({ ...transaction, signature: ["aa"] }));
+    const api = new EnergyPurchaseApi({
+      riskStore: new MemoryRiskStore(),
+      networkFingerprint: "https://api.trongrid.io",
+      fetch: async input => {
+        const url = String(input);
+        if (url.endsWith("/config")) return envelope(config());
+        if (url.endsWith("/price")) return envelope({ amount_sun: 2405000, pay_address: PAY_ADDRESS, can_fulfill: true });
+        if (url.endsWith("/buy")) return envelope({ id: { access_token: "secret" }, state: { leak: "nope" } });
+        return envelope({ rows: [], total: 0 });
+      },
+    });
+    let caught: any;
+    try {
+      await api.purchase({
+        receivers: [RECEIVER], energyPerReceiver: 65000, duration: "1h",
+        expectedAmountSun: 2405000, expectedPayAddress: PAY_ADDRESS, network: "mainnet",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(caught.paymentRisk.recoveredOrderId).toBeUndefined();
+    expect(caught.paymentRisk.recoveredState).toBeUndefined();
+    expect(JSON.stringify(caught.paymentRisk)).not.toContain("secret");
+    expect(JSON.stringify(caught.paymentRisk)).not.toContain("nope");
   });
 
   it("reads public payer history with optional server pagination", async () => {
@@ -315,7 +551,7 @@ describe("energy direct-purchase service", () => {
     }
   });
 
-  it("signs without local broadcast and retries only the same signed transaction", async () => {
+  it.each(["delivered", "refunded"])("retries only the same signed transaction and stops polling at %s", async state => {
     const tronWeb = tronWebHarness();
     vi.mocked(getWalletAddress).mockResolvedValue(PAYER);
     vi.mocked(getSigningClient).mockResolvedValue(tronWeb as any);
@@ -328,7 +564,7 @@ describe("energy direct-purchase service", () => {
       const url = String(input);
       if (url.endsWith("/v1/config")) return envelope(config());
       if (url.endsWith("/v1/price")) {
-        return envelope({ total_sun: 2405000, total_trx: "2.405" });
+        return envelope({ total_sun: 2405000, total_trx: "2.405", payment_address: PAY_ADDRESS, can_fulfill: true });
       }
       if (url.endsWith("/v1/consumer/energy/buy")) {
         expect(init?.redirect).toBe("error");
@@ -341,7 +577,7 @@ describe("energy direct-purchase service", () => {
         if (buyCalls === 1) throw new Error("connection reset");
         return envelope({ id: "7", access_token: "token", state: "paid", tx_id: TX_ID });
       }
-      if (url.endsWith("/v1/consumer/energy/orders/7")) return envelope({ id: 7, state: "delivered" });
+      if (url.endsWith("/v1/consumer/energy/orders/7")) return envelope({ id: 7, state });
       if (url.includes("/v1/consumer/energy/orders/history?")) {
         return envelope({ rows: [{ order_id: "7", payment_tx_id: TX_ID }] });
       }
@@ -351,7 +587,7 @@ describe("energy direct-purchase service", () => {
       baseUrl: "https://energy.example",
       fetch,
       riskStore: store,
-      sleep: async () => {},
+      sleep: async () => { if (buyCalls > 1) throw new Error("unexpected poll after terminal state"); },
       now: () => 1,
     });
 
@@ -366,7 +602,8 @@ describe("energy direct-purchase service", () => {
 
     expect(submitted).toEqual([TX_ID, TX_ID]);
     expect(signTransactionWithWallet).toHaveBeenCalledTimes(1);
-    expect(result).toMatchObject({ ok: true, orderId: "7", txHash: TX_ID, state: "delivered" });
+    expect(result).toMatchObject({ ok: true, orderId: "7", txHash: TX_ID, state });
+    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith("/orders/7"))).toHaveLength(1);
     expect(store.risks).toEqual([]);
     expect("sendRawTransaction" in tronWeb.trx).toBe(false);
   });
@@ -383,7 +620,7 @@ describe("energy direct-purchase service", () => {
     const fetch = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.endsWith("/v1/config")) return envelope(config());
-      if (url.endsWith("/v1/price")) return envelope({ total_sun: 2405000, total_trx: "2.405" });
+      if (url.endsWith("/v1/price")) return envelope({ total_sun: 2405000, total_trx: "2.405", payment_address: PAY_ADDRESS, can_fulfill: true });
       if (url.endsWith("/v1/consumer/energy/buy")) {
         return envelope({ batch: { id: "9", access_token: null, state: "paid" }, payment: { tx_hash: TX_ID } });
       }
@@ -446,7 +683,7 @@ describe("energy direct-purchase service", () => {
       const url = String(input);
       if (url.endsWith("/v1/config")) return envelope(config());
       if (url.endsWith("/v1/price")) {
-        return envelope({ total_sun: 2405000, total_trx: "2.405" });
+        return envelope({ total_sun: 2405000, total_trx: "2.405", payment_address: PAY_ADDRESS, can_fulfill: true });
       }
       if (url.endsWith("/v1/consumer/energy/buy")) {
         buyCalls += 1;
@@ -490,7 +727,7 @@ describe("energy direct-purchase service", () => {
       const url = String(input);
       if (url.endsWith("/v1/config")) return envelope(config());
       if (url.endsWith("/v1/price")) {
-        return envelope({ total_sun: 2405001, total_trx: "2.405001" });
+        return envelope({ amount_sun: 2405001, amount_trx: "2.405001", pay_address: PAY_ADDRESS, can_fulfill: true });
       }
       throw new Error(`unexpected ${url}`);
     });
@@ -548,7 +785,7 @@ describe("energy direct-purchase service", () => {
     vi.mocked(getTronWeb).mockReturnValue(tronWeb as any);
     const store = new MemoryRiskStore();
     const api = new EnergyPurchaseApi({
-      baseUrl: "https://energy.example",
+      baseUrl: "https://tegrow.ablesdxd.link",
       networkFingerprint: "mainnet-provider",
       fetch: vi.fn(async () => new Response(JSON.stringify({
         code: "wallet_rpc_error",
@@ -574,6 +811,11 @@ describe("energy direct-purchase service", () => {
         signed_transaction: { txID: TX_ID, raw_data: {}, raw_data_hex: RAW_HEX, signature: ["aa"], visible: false },
       },
     });
+
+    const newHostFetch = vi.fn();
+    const current = new EnergyPurchaseApi({ fetch: newHostFetch, riskStore: store, networkFingerprint: "mainnet-provider" });
+    await expect(current.reconcilePaymentRisks(PAYER)).resolves.toHaveLength(1);
+    expect(newHostFetch).not.toHaveBeenCalled();
 
     await expect(api.reconcilePaymentRisks(PAYER)).resolves.toMatchObject([{
       paymentConfirmed: false,
