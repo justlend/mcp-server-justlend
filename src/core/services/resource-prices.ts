@@ -9,7 +9,7 @@ export interface ResourcePrices {
 }
 
 const DEFAULT_RESOURCE_PRICES: Omit<ResourcePrices, "source"> = {
-  energyPriceSun: 420,
+  energyPriceSun: 100,
   bandwidthPriceSun: 1000,
   freeBandwidthPerDay: 600,
   sunPerTRX: 1_000_000,

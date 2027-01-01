@@ -46,7 +46,7 @@ describe("resource prices", () => {
     mockGetChainParameters.mockRejectedValueOnce(new Error("rpc unavailable"));
 
     await expect(getResourcePrices("nile")).resolves.toEqual({
-      energyPriceSun: 420,
+      energyPriceSun: 100,
       bandwidthPriceSun: 1000,
       freeBandwidthPerDay: 600,
       sunPerTRX: 1_000_000,
